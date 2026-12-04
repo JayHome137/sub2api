@@ -32,12 +32,11 @@ syncs; check API compatibility rather than overwriting the frontend. The initial
 presentation was ported from kiss-kedaya/sub2api commit
 `25f896f712ce99745decba6f817e794e1fb8e00d`.
 
-The `sub2api-custom-upstream` branch is the official upstream baseline. The
-upstream sync workflow runs daily at 00:30 Singapore time and can also be
-started manually. It updates that baseline to the latest upstream release,
-creates an integration branch from `sub2api-custom`, resolves textual
-conflicts in favor of the custom branch, and opens or updates a PR targeting
-`sub2api-custom`. The PR validation workflow must pass before the PR is merged.
+Upstream security, billing, protocol, and stability fixes are ported
+selectively onto `sub2api-custom` through feature-branch PRs rather than via
+automated daily merges, preserving the AIFOO UI, custom monitor/quality
+features, and independent custom version numbers. The PR validation workflow
+must pass before any PR is merged.
 
 The custom release workflow runs validation on the PR and after a merge to
 `sub2api-custom`; after a successful merge it publishes the matching upstream
