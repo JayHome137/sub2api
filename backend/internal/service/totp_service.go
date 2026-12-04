@@ -334,9 +334,17 @@ func (s *TotpService) VerifyCode(ctx context.Context, userID int64, code string)
 		"user_id", userID,
 		"code_len", len(code))
 
-	// Check rate limiting
+	// Check rate limiting (fail closed if rate limit store is unavailable)
+	if s.cache == nil {
+		slog.Warn("totp_verify_attempts_cache_nil", "user_id", userID)
+		return infraerrors.ServiceUnavailable("TOTP_RATE_LIMIT_UNAVAILABLE", "two-factor verification temporarily unavailable")
+	}
 	attempts, err := s.cache.GetVerifyAttempts(ctx, userID)
-	if err == nil && attempts >= maxTotpAttempts {
+	if err != nil {
+		slog.Warn("totp_verify_attempts_check_failed", "user_id", userID, "error", err)
+		return infraerrors.ServiceUnavailable("TOTP_RATE_LIMIT_UNAVAILABLE", "two-factor verification temporarily unavailable")
+	}
+	if attempts >= maxTotpAttempts {
 		return ErrTotpTooManyAttempts
 	}
 
@@ -390,7 +398,9 @@ func (s *TotpService) VerifyCode(ctx context.Context, userID int64, code string)
 
 	if !valid {
 		// Increment failed attempts
-		_, _ = s.cache.IncrementVerifyAttempts(ctx, userID)
+		if _, incErr := s.cache.IncrementVerifyAttempts(ctx, userID); incErr != nil {
+			slog.Warn("totp_verify_attempts_increment_failed", "user_id", userID, "error", incErr)
+		}
 		return ErrTotpInvalidCode
 	}
 
