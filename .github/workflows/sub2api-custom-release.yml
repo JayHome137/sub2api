@@ -215,10 +215,11 @@ jobs:
           notes="$(cat <<'EOF'
           本版本更新内容：
 
-          - 拒绝 JSON、multipart 与 Responses WebSocket 帧中的重复计费和路由字段，避免实际执行参数与计费参数不一致。
-          - 统一登录 TOTP 挑战判定并在配置读取失败时 fail-closed，保护 OAuth 登录与兑换路径。
-          - 防止并发 OAuth 凭据刷新覆盖新凭据，将上游超时纳入账号 failover，并修正 Alpha Search 工具级 403 的账号池状态处理。
-          - 升级 Go 工具链至 1.27.4，并更新前端依赖安全覆盖。
+          - 升级安全依赖：后端更新 gorilla/websocket、opentelemetry/otel 至 v1.47.0 及 golang.org/x/image 至 v0.45.0；前端更新 dompurify 至 3.5.1 与 cross-spawn 至 7.1.2。
+          - 加固网关与认证安全：隐藏自定义 API Key 冲突避免存在性探测、脱敏客户端 failed 事件中的安全审查详情、TOTP 校验限流存储异常时 fail-closed、修复已绑定 OAuth 登录受账户改邮箱拦截的问题，并强制二进制自更新校验 checksums.txt。
+          - 修复流式与桥接计费漏统计：保留原生 Anthropic 流 message_start 已上报的 output_tokens、补齐 Claude 经 Chat/Responses 桥接的用量采样、修复 Gemini 空 usageMetadata 覆盖已采集用量的问题。
+          - 修复核心协议与调度稳定项：OpenAI 透传错误脱敏与结构化错误保留、compact 流过载改写、Codex WS 字符串 input 规范化、Alpha Search 400 切号、429 长 Retry-After 跳过同号退避、工具名流式分片还原、无 index 并行 tool_calls 与 Responses 对象 arguments 兼容、Responses→Anthropic thinking 预算校验、Anthropic URL 图片源保留、Antigravity QUOTA_EXHAUSTED 立即冷却切号及粘性会话回写 CAS 保护。
+          - 修复 Channel Monitor V2 直方图 INT32_MAX (+Inf) 哨兵值溢出为 2147483.6s 首字延迟的问题。
 
           同步发布全栈镜像、隔离渲染器镜像和 Linux 更新控制面。
           EOF
