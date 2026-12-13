@@ -1052,17 +1052,21 @@ func ChannelMonitorV2HealthForWithThresholds(metrics ChannelMonitorV2Metric, thr
 			parts = append(parts, scored{score: s, weight: thresholds.TTFTWeight, band: result.TTFT})
 		}
 	}
+	cacheScoringEnabled := thresholds.WarningCacheRate > 0 || thresholds.CriticalCacheRate > 0
 	// Cache: need a meaningful denominator; higher rate is better.
 	if metrics.CacheRateDenominator >= result.MinimumSample {
 		s := cacheRateScore(metrics.CacheRate)
-		if thresholds.WarningCacheRate <= 0 && thresholds.CriticalCacheRate <= 0 {
-			// A zero/zero cache threshold means "do not penalize cache misses".
+		if !cacheScoringEnabled {
+			// A zero/zero cache threshold means "do not score cache": keep display
+			// fields neutral without inflating the weighted denominator with a free 100.
 			s = 100
 		}
 		result.CacheScore = &s
 		// Invert for healthBand (lower is worse): use (1 - rate) against warning/critical floors.
 		result.Cache = cacheRateBand(metrics.CacheRate, thresholds.WarningCacheRate, thresholds.CriticalCacheRate)
-		parts = append(parts, scored{score: s, weight: thresholds.CacheWeight, band: result.Cache})
+		if cacheScoringEnabled {
+			parts = append(parts, scored{score: s, weight: thresholds.CacheWeight, band: result.Cache})
+		}
 	}
 
 	if len(parts) == 0 {

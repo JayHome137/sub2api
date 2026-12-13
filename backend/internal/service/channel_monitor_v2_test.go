@@ -508,3 +508,34 @@ func TestChannelMonitorV2HealthTTFTAtTargetIsHealthy(t *testing.T) {
 	require.NotNil(t, h.TTFTScore)
 	require.InDelta(t, 100.0, *h.TTFTScore, 0.01)
 }
+
+func TestChannelMonitorV2HealthDisabledCacheScoringDoesNotInflateOverallScore(t *testing.T) {
+	p50 := int64(2500)
+	// WarningCacheRate=0 & CriticalCacheRate=0 -> cache scoring disabled.
+	// ErrorRate=0.065 with CriticalErrorRate=0.15 -> errorScore=56.67; TTFT=100.
+	// Without free cache weight: (0.60*56.67 + 0.20*100) / 0.80 = 67.5 (warning).
+	health := ChannelMonitorV2HealthForWithThresholds(ChannelMonitorV2Metric{
+		RequestCount:         100,
+		ErrorRate:            0.065,
+		CacheRate:            0,
+		CacheRateDenominator: 100,
+		TTFT:                 ChannelMonitorV2Latency{SampleCount: 100, P50Ms: &p50},
+	}, ChannelMonitorV2HealthThresholds{
+		MinimumSample:     20,
+		WarningErrorRate:  0.05,
+		CriticalErrorRate: 0.15,
+		TargetTTFTMs:      2500,
+		WarningTTFTMs:     5000,
+		CriticalTTFTMs:    15000,
+		WarningCacheRate:  0,
+		CriticalCacheRate: 0,
+		ErrorWeight:       0.60,
+		TTFTWeight:        0.20,
+		CacheWeight:       0.20,
+	})
+	require.Equal(t, "warning", health.Overall)
+	require.NotNil(t, health.Score)
+	require.InDelta(t, 67.5, *health.Score, 0.2)
+	require.NotNil(t, health.CacheScore)
+	require.InDelta(t, 100.0, *health.CacheScore, 0.01)
+}
