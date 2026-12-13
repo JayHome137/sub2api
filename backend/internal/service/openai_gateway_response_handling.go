@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,11 @@ import (
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
+
+// errOpenAISSEPanic is delivered through the existing scan-error path when the
+// async SSE reader goroutine panics. It is a plain error: it must not book an
+// upstream account failure or fail over to another account.
+var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
@@ -246,6 +252,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
 	sawTerminalEvent := false
 	sawFailedEvent := false
+	failedRequestScoped := false
 	sawBareError := false
 	sawResponseFailed := false
 	terminalEventType := ""
@@ -371,7 +378,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
+	invalidDelta := false
 	finalizeStream := func() (*openaiStreamingResult, error) {
+		if invalidDelta {
+			return resultWithUsage(), errInvalidResponsesDelta
+		}
 		if stageFirstOutput && eventInProgress {
 			// EOF dispatches the final SSE event even without a trailing blank line.
 			completeGuardedEvent(true)
@@ -409,6 +420,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 		}
 		if sawFailedEvent {
+			if failedRequestScoped {
+				MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+			}
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
 		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
@@ -443,6 +457,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			result, err := finalizeStream()
 			return result, err, true
+		}
+		if errors.Is(scanErr, errOpenAISSEPanic) {
+			return resultWithUsage(), errOpenAISSEPanic, true
 		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
@@ -492,6 +509,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				// error. Keep its usage and terminal visible to the client.
 				sawBareError = false
 				sawFailedEvent = false
+				failedRequestScoped = false
 				terminalFailurePending = false
 				suppressCurrentEvent = false
 				bareErrorPayload = nil
@@ -608,6 +626,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
+				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
 				terminalFailurePending = !codexFailureTerminal || eventType == "response.failed"
 			}
 			if normalizedData, normalized := normalizeCompletedImageGenerationStatus(dataBytes); normalized {
@@ -800,11 +819,104 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 	}
 
+	var event responsesEvent
+	maxEventBytes := resolveOpenAIResponsesEventMaxBytes(maxLineSize)
+	dispatch := func(queueDrained bool) {
+		defer event.reset()
+		data, valid := event.payload()
+		if invalidDelta {
+			if strings.TrimSpace(data) == "[DONE]" {
+				sawTerminalEvent = true
+			} else if valid && gjson.Valid(data) {
+				kind := effectiveOpenAISSEEventType([]byte(data), event.name)
+				if openAIStreamEventTypeIsTerminal(kind) {
+					s.parseSSEUsageBytesWithType([]byte(data), kind, usage)
+					sawTerminalEvent = true
+				}
+			}
+			return
+		}
+		if !valid {
+			invalidDelta = true
+			stopFirstOutputTimer()
+			firstOutputScanGuard.Store(false)
+			sendErrorEvent("invalid_upstream_delta", "Invalid upstream Responses delta")
+			return
+		}
+		for _, line := range event.lines {
+			processSSELine(line, queueDrained)
+			if streamEarlyErr != nil {
+				return
+			}
+		}
+	}
+	consume := func(line string, queueDrained bool, processed chan struct{}) {
+		if !stageFirstOutput {
+			processSSELine(line, queueDrained)
+		} else if line != "" {
+			incoming := int64(len(line)) + 1
+			// Enforce pre-output staging and post-output event byte/line caps before
+			// buffering an SSE event so unterminated or oversized events cannot OOM.
+			if firstOutputStage != nil && !firstOutputStage.closed {
+				buffered := firstOutputStage.size + event.bytes
+				if buffered+incoming > firstOutputStage.limit || len(event.lines) >= openAIResponsesEventMaxLines {
+					event.reset()
+					handlePendingWriteError(fmt.Errorf("%w: buffered=%d incoming=%d limit=%d lines=%d", errOpenAIFirstOutputStageLimit, buffered, incoming, firstOutputStage.limit, len(event.lines)))
+					if processed != nil {
+						close(processed)
+					}
+					return
+				}
+			} else if event.wouldExceed(incoming, maxEventBytes, openAIResponsesEventMaxLines) {
+				event.reset()
+				logger.LegacyPrintf("service.openai_gateway", "SSE event exceeded post-output limit: account=%d model=%s max_bytes=%d max_lines=%d", account.ID, originalModel, maxEventBytes, openAIResponsesEventMaxLines)
+				if invalidDelta {
+					streamEarlyErr = errInvalidResponsesDelta
+				} else {
+					sendErrorEvent("response_too_large", "SSE event exceeded maximum size")
+					streamEarlyErr = bufio.ErrTooLong
+				}
+				_ = resp.Body.Close()
+				if processed != nil {
+					close(processed)
+				}
+				return
+			}
+			event.add(line)
+		} else {
+			dispatch(queueDrained)
+		}
+		// Release the scanner before a potentially blocking downstream flush.
+		if processed != nil {
+			close(processed)
+		}
+		if stageFirstOutput && line == "" && !invalidDelta && streamEarlyErr == nil {
+			processSSELine("", queueDrained)
+		}
+	}
+	finish := func(scanErr error) (*openaiStreamingResult, error) {
+		// Preserve legacy EOF handling for ordinary streams, but never bill a
+		// pending terminal after a rejected delta without its SSE delimiter.
+		if !invalidDelta && len(event.lines) > 0 && !errors.Is(scanErr, bufio.ErrTooLong) && !errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) {
+			dispatch(true)
+		}
+		if invalidDelta {
+			return finalizeStream()
+		}
+		if streamEarlyErr != nil {
+			return resultWithUsage(), streamEarlyErr
+		}
+		if result, err, done := handleScanErr(scanErr); done {
+			return result, err
+		}
+		return finalizeStream()
+	}
+
 	// 无超时/无 keepalive 的常见路径走同步扫描，减少 goroutine 与 channel 开销。
 	if streamInterval <= 0 && keepaliveInterval <= 0 && firstOutputTimeout <= 0 {
 		defer putSSEScannerBuf64K(scanBuf)
 		for documentScanner.Scan() {
-			processSSELine(documentScanner.Text(), true)
+			consume(documentScanner.Text(), true, nil)
 			if streamEarlyErr != nil {
 				return resultWithUsage(), streamEarlyErr
 			}
@@ -815,10 +927,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				return finalizeStream()
 			}
 		}
-		if result, err, done := handleScanErr(documentScanner.Err()); done {
-			return result, err
-		}
-		return finalizeStream()
+		return finish(documentScanner.Err())
 	}
 
 	type scanEvent struct {
@@ -861,6 +970,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		// Must run before close(events): LIFO; a send on a closed channel would panic.
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			logger.LegacyPrintf("service.openai_gateway", "OpenAI SSE reader panic: account=%d model=%s error=%v\n%s", account.ID, originalModel, recovered, debug.Stack())
+			_ = sendEvent(scanEvent{err: errOpenAISSEPanic})
+		}()
 		for documentScanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: documentScanner.Text()}) {
@@ -876,20 +994,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	for {
 		select {
 		case ev, ok := <-events:
-			if !ok {
-				if stageFirstOutput && eventInProgress {
-					// EOF dispatches the final SSE event even without a trailing blank
-					// line. Do not synthesize extra bytes on the downstream wire.
-					completeGuardedEvent(true)
-				}
-				return finalizeStream()
-			}
-			if result, err, done := handleScanErr(ev.err); done {
+			if !ok || ev.err != nil {
 				markEventProcessed(ev)
-				return result, err
+				return finish(ev.err)
 			}
-			processSSELine(ev.line, len(events) == 0)
-			markEventProcessed(ev)
+			consume(ev.line, len(events) == 0, ev.processed)
 			if streamEarlyErr != nil {
 				return resultWithUsage(), streamEarlyErr
 			}
@@ -905,13 +1014,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 
 		case <-intervalCh:
 			if failureDelivered {
+				if failedRequestScoped {
+					MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+				}
 				return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 			}
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
-			if codexFailureTerminal && sawBareError && !sawResponseFailed {
+			if invalidDelta || (codexFailureTerminal && sawBareError && !sawResponseFailed) {
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
@@ -956,7 +1068,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			)
 
 		case <-keepaliveCh:
-			if clientDisconnected || failureDelivered {
+			if clientDisconnected || failureDelivered || invalidDelta || len(event.lines) > 0 {
 				continue
 			}
 			if eventInProgress {
@@ -1608,12 +1720,6 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		observer.ObserveOpenAI(body, strings.TrimSpace(gjson.GetBytes(body, "type").String()))
 	}
 
-	// Detect SSE responses for ALL account types via Content-Type header.
-	// Some OpenAI-compatible upstreams (including other sub2api instances)
-	// may return SSE even when stream=false was requested.
-	if isEventStreamResponse(resp.Header) {
-		return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
-	}
 	// bodyLooksLikeSSE is a line-level heuristic: real SSE framing requires
 	// "data:"/"event:" field names at the very start of a physical line. A
 	// plain bytes.Contains scan would also match ordinary JSON responses
@@ -1621,6 +1727,22 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	// "event:" (e.g. compact tool output), causing those JSON bodies to be
 	// misrouted into handleSSEToJSON and lose their usage accounting.
 	bodyLooksLikeSSE := bodyHasSSEFraming(body)
+
+	// Detect SSE responses for ALL account types via Content-Type header.
+	// Some OpenAI-compatible upstreams (including other sub2api instances)
+	// may return SSE even when stream=false was requested.
+	if isEventStreamResponse(resp.Header) {
+		// The header can also be wrong the other way: a complete JSON document
+		// may arrive with text/event-stream. Prefer the body when it carries
+		// usage; otherwise the SSE bridge records the request with zero usage
+		// (#9267).
+		if bodyLooksLikeSSE {
+			return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
+		}
+		if _, usageOK := extractOpenAIUsageFromJSONBytes(body); !usageOK {
+			return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
+		}
+	}
 
 	// For OAuth accounts, also fall back to a body-content heuristic because
 	// the upstream may omit the Content-Type header while still sending SSE.
@@ -1675,6 +1797,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 			contentType = upstreamType
 		}
 	}
+	// The body was accepted as JSON above, so a text/event-stream declaration
+	// on the upstream response would make clients parse the JSON as SSE.
+	// Set the header explicitly: c.Data keeps an existing Content-Type that
+	// WriteFilteredHeaders copied from the upstream.
+	if isEventStreamResponse(resp.Header) {
+		contentType = "application/json"
+		c.Writer.Header().Set("Content-Type", contentType)
+	}
 
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
@@ -1725,7 +1855,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
 		}
-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, account, terminalPayload, msg)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 
@@ -1784,6 +1914,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 	}
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+		if ok {
+			c.Writer.Header().Set("Content-Type", contentType)
+		}
 		c.Data(resp.StatusCode, contentType, body)
 	}
 
@@ -1994,8 +2127,51 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 	return updated, !bytes.Equal(updated, payload)
 }
 
-func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string) error {
+func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, account *Account, payload []byte, message string) error {
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
+	if account != nil {
+		ctx := context.Background()
+		if c != nil && c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		if len(payload) > 0 {
+			payload = s.redactAgentIdentitySensitiveBody(ctx, account, payload)
+		}
+		if message != "" {
+			message = string(s.redactAgentIdentitySensitiveBody(ctx, account, []byte(message)))
+		}
+	}
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		errType, code, param, clientMsg := openAINonStreamingClientErrorPayload(account, payload, message)
+		MarkOpsRequestScopedError(c, errType)
+		setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
+		if openAICompactClientWantsStream(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+			sseCode := code
+			if sseCode == "" {
+				sseCode = errType
+			}
+			writeOpenAICompactSSERequestScopedFailureEvent(c, http.StatusBadRequest, errType, sseCode, clientMsg)
+			return fmt.Errorf("non-streaming openai protocol error: %s", clientMsg)
+		}
+		MarkResponseCommitted(c)
+		if resp != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+		errorBody := gin.H{
+			"type":    errType,
+			"message": clientMsg,
+		}
+		if code != "" {
+			errorBody["code"] = code
+		}
+		if param != "" {
+			errorBody["param"] = param
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": errorBody})
+		return fmt.Errorf("non-streaming openai protocol error: %s", clientMsg)
+	}
+	message = sanitizeOpenAIPassthroughClientErrorText(account, message)
 	if message == "" {
 		message = "Upstream returned an invalid non-streaming response"
 	}
@@ -2006,7 +2182,10 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", message)
 		return fmt.Errorf("non-streaming openai protocol error: %s", message)
 	}
-	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	MarkResponseCommitted(c)
+	if resp != nil {
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusBadGateway, gin.H{
 		"error": gin.H{

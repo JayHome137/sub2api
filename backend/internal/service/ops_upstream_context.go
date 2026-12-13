@@ -36,7 +36,10 @@ const (
 
 	// OpsSkipPassthroughKey 由 applyErrorPassthroughRule 在命中 skip_monitoring=true 的规则时设置。
 	// ops_error_logger 中间件检查此 key，为 true 时跳过错误记录。
-	OpsSkipPassthroughKey = "ops_skip_passthrough"
+	OpsSkipPassthroughKey    = "ops_skip_passthrough"
+	OpsLocalErrorTypeKey     = "ops_local_error_type"
+	OpsLocalErrorCodeKey     = "ops_local_error_code"
+	OpsRequestScopedErrorKey = "ops_request_scoped_error"
 
 	// OpsStreamErrorKey 保存 handleStreamingAwareError 在「响应已固化为 HTTP 200 的 SSE 流」
 	// 上就地(in-band)补发错误帧时记录的 OpsStreamError。因为 wire 状态码停留在 200，
@@ -63,6 +66,67 @@ const (
 )
 
 func MarkResponseCommitted(c *gin.Context) { c.Set(ResponseCommittedKey, true) }
+
+// SetOpsLocalErrorType records a gateway-generated local error type and optional code
+// so OpsErrorLoggerMiddleware can preserve normalized error typing when the response
+// envelope omits or non-standardizes it. Passing empty strings clears both fields
+// along with any prior request-scoped marker.
+func SetOpsLocalErrorType(c *gin.Context, errType, code string) {
+	if c == nil {
+		return
+	}
+	errType = strings.TrimSpace(errType)
+	code = strings.TrimSpace(code)
+	if errType == "" && code == "" {
+		c.Set(OpsLocalErrorTypeKey, "")
+		c.Set(OpsLocalErrorCodeKey, "")
+		c.Set(OpsRequestScopedErrorKey, false)
+		return
+	}
+	c.Set(OpsLocalErrorTypeKey, errType)
+	if code != "" {
+		c.Set(OpsLocalErrorCodeKey, code)
+	}
+}
+
+// OpsLocalErrorType returns the gateway-recorded local error type and code, if any.
+func OpsLocalErrorType(c *gin.Context) (string, string) {
+	if c == nil {
+		return "", ""
+	}
+	errType, _ := c.Get(OpsLocalErrorTypeKey)
+	code, _ := c.Get(OpsLocalErrorCodeKey)
+	t, _ := errType.(string)
+	cd, _ := code.(string)
+	return strings.TrimSpace(t), strings.TrimSpace(cd)
+}
+
+// MarkOpsRequestScopedError marks the current request failure as a deterministic
+// client-request error (e.g. HTTP 400 or deterministic SSE 400) so prior failover
+// upstream context does not override client attribution or inflate account failures.
+func MarkOpsRequestScopedError(c *gin.Context, errType string) {
+	if c == nil {
+		return
+	}
+	c.Set(OpsRequestScopedErrorKey, true)
+	if errType = strings.TrimSpace(errType); errType != "" {
+		SetOpsLocalErrorType(c, errType, "")
+	}
+}
+
+// IsOpsRequestScopedError reports whether the current request failure was marked
+// as a deterministic client-request error.
+func IsOpsRequestScopedError(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(OpsRequestScopedErrorKey)
+	if !ok {
+		return false
+	}
+	b, _ := v.(bool)
+	return b
+}
 
 func IsResponseCommitted(c *gin.Context) bool {
 	v, ok := c.Get(ResponseCommittedKey)

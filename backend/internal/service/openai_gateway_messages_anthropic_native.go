@@ -332,6 +332,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	clientDisconnected := false
+	terminalDeliveredToClient := false
+	clientClosedAfterTerminal := false
 	sawTerminalEvent := false
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -419,7 +421,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				if !clientDisconnected {
+				if !clientDisconnected && !clientClosedAfterTerminal {
 					flusher.Flush()
 				}
 				if !sawTerminalEvent {
@@ -467,17 +469,28 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				}
 			}
 
-			if !clientDisconnected {
+			if !clientDisconnected && !clientClosedAfterTerminal {
 				restored := string(reverseToolNamesIfPresent(c, []byte(line)))
 				if _, err := io.WriteString(w, restored); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					if terminalDeliveredToClient {
+						clientClosedAfterTerminal = true
+					} else {
+						clientDisconnected = true
+						logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					}
 				} else if _, err := io.WriteString(w, "\n"); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					if terminalDeliveredToClient {
+						clientClosedAfterTerminal = true
+					} else {
+						clientDisconnected = true
+						logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					}
 				} else if line == "" {
 					// 按 SSE 事件边界刷出，减少每行 flush 带来的 syscall 开销。
 					flusher.Flush()
+					if sawTerminalEvent {
+						terminalDeliveredToClient = true
+					}
 					lastDataAt = time.Now()
 					resetKeepaliveTimer()
 					inPartialEvent = false
@@ -503,7 +516,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
-			if clientDisconnected {
+			if clientDisconnected || clientClosedAfterTerminal || terminalDeliveredToClient {
+				keepaliveCh = nil
 				continue
 			}
 			if inPartialEvent {

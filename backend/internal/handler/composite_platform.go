@@ -176,3 +176,7 @@ func bindOpenAIReasoningEffortPolicyForMessagesRequest(c *gin.Context, apiKey *s
 	}
 	c.Request = c.Request.WithContext(service.WithOpenAIReasoningEffortPolicy(c.Request.Context(), maxEffort, mappings, overLimit))
 }
+
+func openAIWSReasoningEffortPolicyForAccount(c *gin.Context, apiKey *service.APIKey, _ *service.Account) (string, []service.ReasoningEffortMapping, string, bool) {
+	return openAIReasoningEffortPolicyForRequest(c, apiKey)
+}

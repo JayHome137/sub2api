@@ -215,11 +215,11 @@ jobs:
           notes="$(cat <<'EOF'
           本版本更新内容：
 
-          - 升级安全依赖：后端更新 gorilla/websocket、opentelemetry/otel 至 v1.47.0 及 golang.org/x/image 至 v0.45.0；前端更新 dompurify 至 3.5.1 与 cross-spawn 至 7.1.2。
-          - 加固网关与认证安全：隐藏自定义 API Key 冲突避免存在性探测、脱敏客户端 failed 事件中的安全审查详情、TOTP 校验限流存储异常时 fail-closed、修复已绑定 OAuth 登录受账户改邮箱拦截的问题，并强制二进制自更新校验 checksums.txt。
-          - 修复流式与桥接计费漏统计：保留原生 Anthropic 流 message_start 已上报的 output_tokens、补齐 Claude 经 Chat/Responses 桥接的用量采样、修复 Gemini 空 usageMetadata 覆盖已采集用量的问题。
-          - 修复核心协议与调度稳定项：OpenAI 透传错误脱敏与结构化错误保留、compact 流过载改写、Codex WS 字符串 input 规范化、Alpha Search 400 切号、429 长 Retry-After 跳过同号退避、工具名流式分片还原、无 index 并行 tool_calls 与 Responses 对象 arguments 兼容、Responses→Anthropic thinking 预算校验、Anthropic URL 图片源保留、Antigravity QUOTA_EXHAUSTED 立即冷却切号及粘性会话回写 CAS 保护。
-          - 修复 Channel Monitor V2 直方图 INT32_MAX (+Inf) 哨兵值溢出为 2147483.6s 首字延迟的问题。
+          - 升级运行时与依赖版本：Go 工具链及镜像升级至 1.27.5，`golang.org/x/net` 升级至 v0.64.0，前端 `vue-i18n` 升级至 ^11.4.25。
+          - 模型与推理能力扩展：新增 GPT-6.3 Astra、Codex CLI 0.177.3 客户端适配、`persistent` 服务层级定价与默认 `max` 推理档位、MiniMax M4 与 GLM-5.4 模型支持；修复模型白名单/密钥弹窗等关联配置。
+          - 修复 OpenAI 转发调度与冷却：模型冷却优先按实际转发模型触发，不再误伤同账号其它模型；修复 Astra 6.3 视频输入场景的 `call_id` 兼容与透传实际模型记录。
+          - 修复计费与监控准确率：移除用法去重键中的 `X-Client-Request-Id` 防止误去重、`service_tier=flex` 仅在响应明确确认时按半价计费、修复 Channel Monitor V2 禁用缓存指标时的评分分母计算。
+          - 加固流式网关与协议稳定性：校验并拦截损坏的 OpenAI Responses SSE delta 与超大事件防 OOM、将确定性 SSE 400 请求错误规范归因并避免误伤账号健康率、修复非流式响应携带 `text/event-stream` 头导致忽略 `usage`、增加 SSE reader panic 恢复及防止终态事件写出后误判客户端断连。
 
           同步发布全栈镜像、隔离渲染器镜像和 Linux 更新控制面。
           EOF

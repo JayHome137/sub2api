@@ -22,6 +22,43 @@ import (
 	"go.uber.org/zap"
 )
 
+// A model mapping can hide the original model's Responses requirement. Chat
+// Completions has no equivalent for video references, file_id videos, or their
+// replay items.
+func hasResponsesVideoInput(tools []apicompat.ResponsesTool, input json.RawMessage) bool {
+	for _, tool := range tools {
+		if strings.TrimSpace(tool.Type) == "video_read" {
+			return true
+		}
+	}
+	items := gjson.ParseBytes(input)
+	if !items.IsArray() {
+		return false
+	}
+	found := false
+	items.ForEach(func(_, item gjson.Result) bool {
+		typ := strings.TrimSpace(item.Get("type").String())
+		if isCodexVideoCallItemType(typ) || typ == "input_video_reference" ||
+			(typ == "input_video" && strings.TrimSpace(item.Get("file_id").String()) != "") {
+			found = true
+			return false
+		}
+		if content := item.Get("content"); content.IsArray() {
+			content.ForEach(func(_, part gjson.Result) bool {
+				pt := strings.TrimSpace(part.Get("type").String())
+				if pt == "input_video_reference" ||
+					(pt == "input_video" && strings.TrimSpace(part.Get("file_id").String()) != "") {
+					found = true
+					return false
+				}
+				return true
+			})
+		}
+		return !found
+	})
+	return found
+}
+
 // forwardResponsesViaRawChatCompletions serves /v1/responses clients through an
 // upstream that only supports /v1/chat/completions.
 func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
@@ -72,12 +109,32 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 
 	billingModel := resolveOpenAIForwardModel(account, originalModel, "")
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, body); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, policyErr)
+		}
+		return nil, policyErr
+	} else if changed {
+		body = cappedBody
+		if responsesReq.Reasoning != nil {
+			responsesReq.Reasoning.Effort = gjson.GetBytes(body, "reasoning.effort").String()
+		}
+	}
 	if err := validateGPT61SolCompatRequest(body, upstreamModel); err != nil {
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	if openai.IsGPT61SolModelSpelling(upstreamModel) && len(effectiveTools) > 0 {
-		err := fmt.Errorf("gpt-6.1-sol requires Responses for tool calls; this account only supports Chat Completions")
+	videoInput := hasResponsesVideoInput(effectiveTools, responsesReq.Input)
+	if videoInput || ((openai.IsGPT61SolModelSpelling(upstreamModel) || openai.GPT63ModelID(upstreamModel) != "") && len(effectiveTools) > 0) {
+		base := normalizeKnownOpenAICodexModel(upstreamModel)
+		if base == "" {
+			base = upstreamModel
+		}
+		feature := "tool calls"
+		if videoInput {
+			feature = "video input"
+		}
+		err := fmt.Errorf("%s requires Responses for %s; this account only supports Chat Completions", base, feature)
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
@@ -85,6 +142,10 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	chatReq.Model = upstreamModel
+	if openai.GPT63ModelID(upstreamModel) != "" {
+		chatReq.Temperature = nil
+		chatReq.TopP = nil
+	}
 	if clientStream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
 	}

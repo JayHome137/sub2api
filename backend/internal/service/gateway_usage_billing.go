@@ -215,17 +215,17 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 }
 
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
-	// Forced durable money-event IDs must win over client/local context IDs so
-	// standalone web_search / async video cannot collapse under a reused client id.
+	// Forced durable money-event IDs must win over local context IDs so
+	// standalone web_search / async video cannot collapse under a shared id.
 	if requestID := strings.TrimSpace(upstreamRequestID); requestID != "" {
 		if isForcedUsageBillingRequestID(requestID) {
 			return requestID
 		}
 	}
+	// Never use client-controlled X-Client-Request-Id as the billing dedup key:
+	// a client retrying after a $0 refusal or small request with the same header
+	// would collide with the prior fingerprint and drop billing for the real turn.
 	if ctx != nil {
-		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
-		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 			return "local:" + strings.TrimSpace(requestID)
 		}
@@ -275,9 +275,6 @@ func resolveUsageBillingPayloadFingerprint(ctx context.Context, requestPayloadHa
 		return payloadHash
 	}
 	if ctx != nil {
-		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
-			return "client:" + strings.TrimSpace(clientRequestID)
-		}
 		if requestID, _ := ctx.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 			return "local:" + strings.TrimSpace(requestID)
 		}

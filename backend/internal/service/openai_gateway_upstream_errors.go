@@ -776,6 +776,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
+		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
 		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -969,6 +970,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	switch {
 	case resp.StatusCode == 400:
 		errType = "invalid_request_error"
+		MarkOpsRequestScopedError(c, errType)
 	case resp.StatusCode == 404:
 		errType = "not_found_error"
 	case resp.StatusCode == 429:

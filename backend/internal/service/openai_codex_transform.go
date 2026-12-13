@@ -11,6 +11,8 @@ import (
 )
 
 var codexModelMap = map[string]string{
+	"gpt-6.3-astra":        "gpt-6.3-astra",
+	"gpt-6.1-sol":          "gpt-6.1-sol",
 	"gpt-6-sol":            "gpt-6-sol",
 	"gpt-6-luna":           "gpt-6-luna",
 	"gpt-6-astra":          "gpt-6-astra",
@@ -62,6 +64,8 @@ var codexVersionModelPrefixes = []struct {
 	prefix string
 	target string
 }{
+	{prefix: "gpt-6.3-astra", target: "gpt-6.3-astra"},
+	{prefix: "gpt-6.1-sol", target: "gpt-6.1-sol"},
 	{prefix: "gpt-6-sol", target: "gpt-6-sol"},
 	{prefix: "gpt-6-luna", target: "gpt-6-luna"},
 	{prefix: "gpt-5.6-sol", target: "gpt-5.6-sol"},
@@ -1238,6 +1242,9 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any) bool {
 
 func normalizeOpenAIModelForUpstream(account *Account, model string) string {
 	if account == nil || account.UsesOpenAICodexProtocol() {
+		if openai.GPT63ModelID(model) != "" {
+			return NormalizeOpenAICompatRequestedModel(model)
+		}
 		return normalizeCodexModel(model)
 	}
 	model = strings.TrimSpace(model)
@@ -1538,6 +1545,10 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 }
 
 func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	// Video calls and their references use the opaque ID returned by the model.
+	if isCodexVideoCallItemType(itemType) {
+		return id
+	}
 	if preserve && len(id) <= codexCallIDMaxLength {
 		return id
 	}
@@ -1700,25 +1711,27 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 
 		if isCodexToolCallItemType(typ) {
-			callID, ok := m["call_id"].(string)
-			if !ok || strings.TrimSpace(callID) == "" {
-				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
-					callID = id
-					ensureCopy()
-					newItem["call_id"] = callID
+			// A video item's id and call_id identify different objects. Never
+			// synthesize one from the other or apply function-call prefixes.
+			if !isCodexVideoCallItemType(typ) {
+				callID, ok := m["call_id"].(string)
+				if !ok || strings.TrimSpace(callID) == "" {
+					if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
+						callID = id
+						ensureCopy()
+						newItem["call_id"] = callID
+					}
+				}
+
+				if callID != "" {
+					fixedCallID := fixCallIDPrefix(callID)
+					if fixedCallID != callID {
+						ensureCopy()
+						newItem["call_id"] = fixedCallID
+					}
 				}
 			}
-
-			if callID != "" {
-				fixedCallID := fixCallIDPrefix(callID)
-				if fixedCallID != callID {
-					ensureCopy()
-					newItem["call_id"] = fixedCallID
-				}
-			}
-		}
-
-		if !isCodexToolCallItemType(typ) {
+		} else {
 			ensureCopy()
 			delete(newItem, "call_id")
 		}
@@ -1750,24 +1763,6 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		filtered = append(filtered, newItem)
 	}
 	return filtered
-}
-
-func isCodexToolCallItemType(typ string) bool {
-	switch typ {
-	case "function_call",
-		"tool_call",
-		"local_shell_call",
-		"tool_search_call",
-		"custom_tool_call",
-		"mcp_tool_call",
-		"function_call_output",
-		"mcp_tool_call_output",
-		"custom_tool_call_output",
-		"tool_search_output":
-		return true
-	default:
-		return false
-	}
 }
 
 // isCodexToolCallInputType 仅匹配 call-input 类型（不含 output），这些类型的

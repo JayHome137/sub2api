@@ -5,14 +5,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
 func TestSanitizeOpenAIResponsesOrphanToolOutputs(t *testing.T) {
+	t.Run("video results survive cleanup alongside unrelated function outputs", func(t *testing.T) {
+		videoCall := map[string]any{"type": "video_metadata_call", "call_id": "call_meta"}
+		videoResult := map[string]any{"type": "video_read_call_output", "call_id": "call_read", "output": "unavailable"}
+		input := []any{
+			videoCall, videoResult,
+			map[string]any{"type": "function_call_output", "call_id": "call_meta", "output": "unrelated"},
+		}
+		reqBody := map[string]any{"input": input}
+		require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(reqBody, input, false))
+		require.Equal(t, []any{videoCall, videoResult}, reqBody["input"])
+	})
+
 	t.Run("named standalone inputs do not legitimize orphan results", func(t *testing.T) {
 		named := map[string]any{"type": "function_call_output", "name": "send_message_to_thread", "namespace": "codex_app", "output": "delegation"}
 		input := []any{
@@ -219,4 +234,35 @@ func TestOpenAIGatewayService_PreservesOversizedToolOutputForUpstream(t *testing
 	require.NotNil(t, result)
 	require.Len(t, upstream.bodies, 1)
 	require.Equal(t, oversized, gjson.GetBytes(upstream.bodies[0], "input.1.output").String())
+}
+
+func TestResponsesVideoHistoryRequiresResponsesEvenWithoutTools(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := &Account{
+		ID:          1,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Extra:       map[string]any{"openai_responses_mode": "force_chat_completions"},
+	}
+	for _, item := range []string{
+		`{"role":"user","content":[{"type":"input_video_reference","execution":"client","video_id":"clip"}]}`,
+		`{"role":"user","content":[{"type":"input_video","file_id":"file_vid_123"}]}`,
+		`{"type":"video_read_call_output","call_id":"call_read","output":"unavailable"}`,
+		`{"type":"video_metadata_call","call_id":"call_meta","video_id":"clip"}`,
+	} {
+		body := `{"model":"gpt-4o","input":[` + item + `]}`
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		upstream := &httpUpstreamRecorder{}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		_, err := svc.forwardResponsesViaRawChatCompletions(t.Context(), c, account, []byte(body))
+		require.ErrorContains(t, err, "requires Responses for video input")
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Empty(t, upstream.requests)
+	}
+	require.False(t, hasResponsesVideoInput(nil, []byte(`[{"role":"user","content":[{"type":"input_text","text":"input_video_reference"}]}]`)))
 }

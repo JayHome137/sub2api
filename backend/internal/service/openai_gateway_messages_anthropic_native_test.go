@@ -4,12 +4,17 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -212,4 +217,104 @@ func TestNativeAnthropicPassthroughLeavesOtherThinkingUntouched(t *testing.T) {
 			require.JSONEq(t, tt.body, string(upstream.lastBody))
 		})
 	}
+}
+
+type postMessageStopFailWriter struct {
+	gin.ResponseWriter
+	mu         sync.Mutex
+	buf        strings.Builder
+	triggered  bool
+	onFlushed  func()
+}
+
+func (w *postMessageStopFailWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.triggered {
+		w.mu.Unlock()
+		return 0, errors.New("broken pipe after message_stop flush")
+	}
+	w.buf.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *postMessageStopFailWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func (w *postMessageStopFailWriter) Flush() {
+	w.ResponseWriter.Flush()
+	w.mu.Lock()
+	hit := !w.triggered && strings.Contains(w.buf.String(), `"message_stop"`)
+	if hit {
+		w.triggered = true
+	}
+	cb := w.onFlushed
+	w.mu.Unlock()
+	if hit && cb != nil {
+		cb()
+	}
+}
+
+func TestNativeAnthropicPassthrough_PostTerminalClientCloseDoesNotSetClientDisconnect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	flushedStop := make(chan struct{}, 1)
+	c.Writer = &postMessageStopFailWriter{
+		ResponseWriter: c.Writer,
+		onFlushed: func() {
+			select {
+			case flushedStop <- struct{}{}:
+			default:
+			}
+		},
+	}
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_native_post_stop"}},
+		Body:       pr,
+	}
+	svc := &OpenAIGatewayService{
+		cfg: &config.Config{
+			Gateway: config.GatewayConfig{
+				StreamDataIntervalTimeout: 5,
+			},
+		},
+	}
+	acct := &Account{ID: 71, Platform: PlatformDeepseek}
+
+	go func() {
+		_, _ = io.WriteString(pw, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"deepseek-chat","usage":{"input_tokens":50,"output_tokens":1}}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+			``,
+		}, "\n"))
+		select {
+		case <-flushedStop:
+		case <-time.After(time.Second):
+		}
+		_, _ = io.WriteString(pw, "\n")
+		_ = pw.Close()
+	}()
+
+	res, err := svc.handleNativeAnthropicStreamingResponse(c.Request.Context(), resp, c, acct, "deepseek-chat", "deepseek-chat", "deepseek-chat", nil, time.Now())
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.False(t, res.ClientDisconnect, "post-message_stop client close must not set ClientDisconnect")
+	require.Equal(t, 50, res.Usage.InputTokens)
+	require.Equal(t, 12, res.Usage.OutputTokens)
 }
