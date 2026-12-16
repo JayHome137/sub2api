@@ -49,15 +49,32 @@ func normalizeScheduledCandyAnswer(value string) string {
 	return strings.ToLower(strings.Join(strings.Fields(value), " "))
 }
 
-var scheduledCandyAnswerCue = regexp.MustCompile(`(?i)(?:答案|answer|result|选择|取出|最少(?:取出)?|因此|所以)[^0-9]{0,24}([0-9]+)`)
+var scheduledCandyAnswerCue = regexp.MustCompile(`(?i)(?:答案|答\s*[:：]|answer|result|选择|取出|摸出|最少(?:取出|摸出)?|至少(?:取出|摸出)?|因此|所以)[^0-9]{0,24}([0-9]+)`)
+var scheduledCandyBoxedAnswer = regexp.MustCompile(`\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}`)
+var scheduledCandyLeadingBreakdown = regexp.MustCompile(`^(?:共|一共|总共|至少|最少|需要|需)?\s*([0-9]+)\s*(?:个|颗|粒|只|块|candies|candy)?\s*(?:[，,。．.]?\s*[（(][^）)]*[）)]|[,，]\s*(?:其中|包括|分别)[^。．.!！\n]*)\s*[。．.!！]?$`)
 var scheduledCandyNumber = regexp.MustCompile(`\d+`)
 
-// extractScheduledCandyAnswers accepts a bare number or numbers attached to
-// explicit answer cues. Multiple conditional choices remain candidates.
+// extractScheduledCandyAnswers accepts a bare number, a leading direct answer
+// followed by a parenthetical breakdown, boxed LaTeX answers, or numbers
+// attached to explicit answer cues. Multiple conditional choices remain candidates.
 func extractScheduledCandyAnswers(value string) []string {
 	value = normalizeScheduledCandyAnswer(value)
 	if value == "" {
 		return nil
+	}
+	if matches := scheduledCandyLeadingBreakdown.FindStringSubmatch(value); len(matches) == 2 {
+		return []string{matches[1]}
+	}
+	if matches := scheduledCandyBoxedAnswer.FindAllStringSubmatch(value, -1); len(matches) > 0 {
+		answers := make([]string, 0, len(matches))
+		for _, match := range matches {
+			if nums := scheduledCandyNumber.FindAllString(match[1], -1); len(nums) == 1 {
+				answers = append(answers, nums[0])
+			}
+		}
+		if len(answers) > 0 {
+			return answers
+		}
 	}
 	if matches := scheduledCandyAnswerCue.FindAllStringSubmatch(value, -1); len(matches) > 0 {
 		answers := make([]string, 0, len(matches))

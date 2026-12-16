@@ -109,3 +109,37 @@ func TestScheduledTestQualityPromptsMatchMigrationBackfill(t *testing.T) {
 		t.Errorf("migration prompt hashes not represented in evaluator: %v", wantHashes)
 	}
 }
+
+func TestNormalizeScheduledTestPlanRequiresExplicitCandyExpectedAnswer(t *testing.T) {
+	err := normalizeScheduledTestPlan(&ScheduledTestPlan{
+		QualityCheckEnabled: true,
+		QualityMode:         ScheduledTestQualityModeCandy,
+		PromptText:          DefaultScheduledTestCandyPrompt,
+	})
+	if err == nil {
+		t.Fatal("expected candy plan without expected answer to fail validation")
+	}
+
+	err = normalizeScheduledTestPlan(&ScheduledTestPlan{
+		QualityCheckEnabled:   true,
+		QualityMode:           ScheduledTestQualityModeCandy,
+		PromptText:            DefaultScheduledTestCandyPrompt,
+		QualityExpectedAnswer: "无数字",
+	})
+	if err == nil {
+		t.Fatal("expected candy plan with non-numeric expected answer to fail validation")
+	}
+
+	plan := &ScheduledTestPlan{
+		QualityCheckEnabled:   true,
+		QualityMode:           ScheduledTestQualityModeCandy,
+		PromptText:            DefaultScheduledTestCandyPrompt,
+		QualityExpectedAnswer: " 21 ",
+	}
+	if err := normalizeScheduledTestPlan(plan); err != nil {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+	if plan.QualityExpectedAnswer != "21" {
+		t.Fatalf("expected trimmed answer %q, got %q", "21", plan.QualityExpectedAnswer)
+	}
+}
