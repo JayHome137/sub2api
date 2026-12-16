@@ -144,8 +144,15 @@
             <div>
               <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
                 {{ t('admin.scheduledTests.qualityExpectedAnswer') }}
+                <span class="text-red-500">*</span>
               </label>
-              <Input v-model="newPlan.quality_expected_answer" :placeholder="defaultScheduledTestCandyAnswer" />
+              <Input
+                v-model="newPlan.quality_expected_answer"
+                required
+                :placeholder="t('admin.scheduledTests.qualityExpectedAnswerPlaceholder')"
+                :hint="t('admin.scheduledTests.qualityExpectedAnswerHelp')"
+                :error="newPlanCandyAnswerError"
+              />
             </div>
           </div>
           <div class="sm:col-span-2">
@@ -403,8 +410,15 @@
                 <div>
                   <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
                     {{ t('admin.scheduledTests.qualityExpectedAnswer') }}
+                    <span class="text-red-500">*</span>
                   </label>
-                  <Input v-model="editForm.quality_expected_answer" :placeholder="defaultScheduledTestCandyAnswer" />
+                  <Input
+                    v-model="editForm.quality_expected_answer"
+                    required
+                    :placeholder="t('admin.scheduledTests.qualityExpectedAnswerPlaceholder')"
+                    :hint="t('admin.scheduledTests.qualityExpectedAnswerHelp')"
+                    :error="editFormCandyAnswerError"
+                  />
                 </div>
               </div>
               <div class="sm:col-span-2">
@@ -609,8 +623,7 @@ import type { ScheduledTestPlan, ScheduledTestResult } from '@/types'
 const { t } = useI18n()
 const appStore = useAppStore()
 const defaultScheduledTestPrompt = '请生成可直接运行的单文件HTML，使用内联SVG绘制鹈鹕骑自行车的二维循环动画。画面以鹈鹕和自行车为主体，展示清晰的身体结构、踩踏动作和车轮转动，配合协调的背景、配色与层次。动画应流畅自然、衔接连续，并适配不同屏幕尺寸。禁止依赖外部资源，只输出完整HTML，不要代码围栏或解释文字。'
-const defaultScheduledTestCandyPrompt = '在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）\n苹果味 桃子味 西瓜味\n圆形 7 9 8\n五角星形 7 6 4\n请直接给出答案。'
-const defaultScheduledTestCandyAnswer = '29'
+const defaultScheduledTestCandyPrompt = '在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）\n苹果味 桃子味 西瓜味\n圆形 7 9 8\n五角星形 7 6 4\n请只输出最终的阿拉伯数字，不要单位、不要括号拆分说明、不要过程或任何其他文字。'
 const qualityModeOptions = computed<SelectOption[]>(() => [
   { value: 'pelican', label: t('admin.scheduledTests.qualityModePelican') },
   { value: 'candy', label: t('admin.scheduledTests.qualityModeCandy') }
@@ -640,6 +653,7 @@ const loadingAutoPause = ref(false)
 const savingAutoPause = ref(false)
 const autoPauseEnabled = ref(true)
 const creating = ref(false)
+const createAttempted = ref(false)
 const loadingResults = ref(false)
 const plans = ref<ScheduledTestPlan[]>([])
 const results = ref<ScheduledTestResult[]>([])
@@ -653,6 +667,8 @@ const showDeleteConfirm = ref(false)
 const deletingPlan = ref<ScheduledTestPlan | null>(null)
 const editingPlanId = ref<number | null>(null)
 const updating = ref(false)
+const editAttempted = ref(false)
+let isStartingEdit = false
 const editForm = reactive({
   model_id: '' as string,
   prompt_text: '' as string,
@@ -662,7 +678,7 @@ const editForm = reactive({
   auto_recover: false,
   quality_check_enabled: false,
   quality_mode: 'pelican' as string,
-  quality_expected_answer: defaultScheduledTestCandyAnswer,
+  quality_expected_answer: '' as string,
   reasoning_effort: '' as string
 })
 
@@ -675,11 +691,26 @@ const newPlan = reactive({
   auto_recover: false,
   quality_check_enabled: false,
   quality_mode: 'pelican' as string,
-  quality_expected_answer: defaultScheduledTestCandyAnswer,
+  quality_expected_answer: '' as string,
   reasoning_effort: '' as string
 })
 
+const getCandyAnswerError = (value: string, enabled: boolean, mode: string, attempted: boolean) => {
+  if (!enabled || mode !== 'candy') return ''
+  const trimmed = value.trim()
+  if (!trimmed) return attempted ? t('admin.scheduledTests.qualityExpectedAnswerRequired') : ''
+  const numbers = trimmed.match(/\d+/g)
+  return numbers && numbers.length === 1 ? '' : t('admin.scheduledTests.qualityExpectedAnswerInvalid')
+}
+const newPlanCandyAnswerError = computed(() =>
+  getCandyAnswerError(newPlan.quality_expected_answer, newPlan.quality_check_enabled, newPlan.quality_mode, createAttempted.value)
+)
+const editFormCandyAnswerError = computed(() =>
+  getCandyAnswerError(editForm.quality_expected_answer, editForm.quality_check_enabled, editForm.quality_mode, editAttempted.value)
+)
+
 const resetNewPlan = () => {
+  createAttempted.value = false
   newPlan.model_id = ''
   newPlan.prompt_text = defaultScheduledTestPrompt
   newPlan.cron_expression = ''
@@ -688,7 +719,7 @@ const resetNewPlan = () => {
   newPlan.auto_recover = false
   newPlan.quality_check_enabled = false
   newPlan.quality_mode = 'pelican'
-  newPlan.quality_expected_answer = defaultScheduledTestCandyAnswer
+  newPlan.quality_expected_answer = ''
   newPlan.reasoning_effort = ''
 }
 
@@ -789,13 +820,12 @@ const handleAutoPauseToggle = async (enabled: boolean) => {
 
 watch(() => newPlan.quality_mode, (mode) => {
   newPlan.prompt_text = mode === 'candy' ? defaultScheduledTestCandyPrompt : defaultScheduledTestPrompt
-  if (mode === 'candy' && !newPlan.quality_expected_answer.trim()) newPlan.quality_expected_answer = defaultScheduledTestCandyAnswer
 })
 
 watch(() => editForm.quality_mode, (mode) => {
+  if (isStartingEdit) return
   editForm.prompt_text = mode === 'candy' ? defaultScheduledTestCandyPrompt : defaultScheduledTestPrompt
-  if (mode === 'candy' && !editForm.quality_expected_answer.trim()) editForm.quality_expected_answer = defaultScheduledTestCandyAnswer
-})
+}, { flush: 'sync' })
 
 const loadPlans = async () => {
   if (!props.accountId) return
@@ -813,6 +843,12 @@ const loadPlans = async () => {
 
 const handleCreate = async () => {
   if (!props.accountId || !newPlan.model_id || !newPlan.cron_expression) return
+  createAttempted.value = true
+  const candyErr = getCandyAnswerError(newPlan.quality_expected_answer, newPlan.quality_check_enabled, newPlan.quality_mode, true)
+  if (candyErr) {
+    appStore.showError(candyErr)
+    return
+  }
   creating.value = true
   try {
     const maxResults = Number(newPlan.max_results) || 100
@@ -826,7 +862,7 @@ const handleCreate = async () => {
       auto_recover: newPlan.auto_recover,
       quality_check_enabled: newPlan.quality_check_enabled,
       quality_mode: newPlan.quality_mode,
-      quality_expected_answer: newPlan.quality_expected_answer,
+      quality_expected_answer: newPlan.quality_expected_answer.trim(),
       reasoning_effort: newPlan.reasoning_effort
     })
     appStore.showSuccess(t('admin.scheduledTests.createSuccess'))
@@ -854,6 +890,8 @@ const handleToggleEnabled = async (plan: ScheduledTestPlan, enabled: boolean) =>
 }
 
 const startEdit = (plan: ScheduledTestPlan) => {
+  isStartingEdit = true
+  editAttempted.value = false
   editingPlanId.value = plan.id
   editForm.model_id = plan.model_id
   editForm.prompt_text = plan.prompt_text || defaultScheduledTestPrompt
@@ -863,16 +901,24 @@ const startEdit = (plan: ScheduledTestPlan) => {
   editForm.auto_recover = plan.auto_recover
   editForm.quality_check_enabled = plan.quality_check_enabled
   editForm.quality_mode = plan.quality_mode || 'pelican'
-  editForm.quality_expected_answer = plan.quality_expected_answer || defaultScheduledTestCandyAnswer
+  editForm.quality_expected_answer = plan.quality_expected_answer || ''
   editForm.reasoning_effort = plan.reasoning_effort || ''
+  isStartingEdit = false
 }
 
 const cancelEdit = () => {
+  editAttempted.value = false
   editingPlanId.value = null
 }
 
 const handleEdit = async () => {
   if (!editingPlanId.value || !editForm.model_id || !editForm.cron_expression) return
+  editAttempted.value = true
+  const candyErr = getCandyAnswerError(editForm.quality_expected_answer, editForm.quality_check_enabled, editForm.quality_mode, true)
+  if (candyErr) {
+    appStore.showError(candyErr)
+    return
+  }
   updating.value = true
   try {
     const updated = await adminAPI.scheduledTests.update(editingPlanId.value, {
@@ -884,7 +930,7 @@ const handleEdit = async () => {
       auto_recover: editForm.auto_recover,
       quality_check_enabled: editForm.quality_check_enabled,
       quality_mode: editForm.quality_mode,
-      quality_expected_answer: editForm.quality_expected_answer,
+      quality_expected_answer: editForm.quality_expected_answer.trim(),
       reasoning_effort: editForm.reasoning_effort
     })
     const index = plans.value.findIndex((p) => p.id === editingPlanId.value)

@@ -42,7 +42,7 @@ type updateScheduledTestPlanRequest struct {
 	AutoRecover           *bool   `json:"auto_recover"`
 	QualityCheckEnabled   *bool   `json:"quality_check_enabled"`
 	QualityMode           string  `json:"quality_mode"`
-	QualityExpectedAnswer string  `json:"quality_expected_answer"`
+	QualityExpectedAnswer *string `json:"quality_expected_answer"`
 	ReasoningEffort       *string `json:"reasoning_effort"`
 }
 
@@ -143,8 +143,8 @@ func (h *ScheduledTestHandler) Update(c *gin.Context) {
 	if req.QualityMode != "" {
 		existing.QualityMode = req.QualityMode
 	}
-	if req.QualityExpectedAnswer != "" {
-		existing.QualityExpectedAnswer = req.QualityExpectedAnswer
+	if req.QualityExpectedAnswer != nil {
+		existing.QualityExpectedAnswer = *req.QualityExpectedAnswer
 	}
 	if req.ReasoningEffort != nil {
 		existing.ReasoningEffort = *req.ReasoningEffort
