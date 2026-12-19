@@ -410,7 +410,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	instructions := gjson.GetBytes(body, "instructions")
 	instructionsEmpty := !instructions.Exists() || instructions.Type != gjson.String || strings.TrimSpace(instructions.String()) == ""
-	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
+	synthesize := instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses
+	cacheableDefault := synthesize && !isCompactRequest && usesCacheableCodexDeveloperPrefix(upstreamModel)
+	if synthesize && !cacheableDefault {
 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
 	}
 	if billingModel != requestedModel {
@@ -430,6 +432,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "minimal" {
 		markPatchSet("reasoning.effort", "none")
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
+	}
+	if cacheableDefault {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if applyCacheableCodexDefault(decoded, upstreamModel) {
+			markDecodedModified()
+		}
 	}
 	if strings.TrimSpace(gjson.GetBytes(body, "text.format.type").String()) == "json_schema" ||
 		strings.TrimSpace(gjson.GetBytes(body, "response_format.type").String()) == "json_schema" {
@@ -546,6 +557,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                          isCodexCLI,
 				IsCompact:                           isCompactRequest,
+				SkipDefaultInstructions:             cacheableDefault,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
 			})
@@ -634,19 +646,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 		}
 		// /v1/responses 的规范输出上限字段是 max_output_tokens；部分客户端仍按
-		// Chat Completions 习惯发送 max_tokens，兼容 Responses 上游会拒绝该字段（#4417）。
-		// 仅对 OpenAI 平台归一化：Anthropic 合法使用 max_tokens，其 max_output_tokens
-		// 反向转换已在上方 switch 中处理。
-		if account.Platform == PlatformOpenAI {
+		// Chat Completions 习惯发送 max_tokens / max_completion_tokens，兼容 Responses
+		// 上游会拒绝或忽略这些字段（#4417）。对 OpenAI / DeepSeek 平台归一化：
+		// Anthropic 合法使用 max_tokens，其 max_output_tokens 反向转换已在上方处理。
+		hasMaxOutputTokens := maxOutputTokens.Exists() && maxOutputTokens.Type != gjson.Null
+		if account.Platform == PlatformOpenAI || account.Platform == PlatformDeepseek {
 			if maxTokens := gjson.GetBytes(body, "max_tokens"); maxTokens.Exists() {
-				if !gjson.GetBytes(body, "max_output_tokens").Exists() {
+				if !hasMaxOutputTokens && maxTokens.Type != gjson.Null {
 					markPatchSet("max_output_tokens", maxTokens.Value())
+					hasMaxOutputTokens = true
 				}
 				markPatchDelete("max_tokens")
 			}
 		}
-		if gjson.GetBytes(body, "max_completion_tokens").Exists() && (account.Type == AccountTypeAPIKey || account.Platform != PlatformOpenAI) {
-			markPatchDelete("max_completion_tokens")
+		if maxCompletionTokens := gjson.GetBytes(body, "max_completion_tokens"); maxCompletionTokens.Exists() {
+			if account.Platform == PlatformDeepseek && !hasMaxOutputTokens && maxCompletionTokens.Type != gjson.Null {
+				markPatchSet("max_output_tokens", maxCompletionTokens.Value())
+				hasMaxOutputTokens = true
+			}
+			if account.Type == AccountTypeAPIKey || account.Platform != PlatformOpenAI {
+				markPatchDelete("max_completion_tokens")
+			}
 		}
 		for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier", "prompt_cache_options"} {
 			if gjson.GetBytes(body, unsupportedField).Exists() {

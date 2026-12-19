@@ -854,6 +854,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	}
 
 	if req.GroupID != nil {
+		if *req.GroupID <= 0 {
+			return nil, infraerrors.BadRequest("API_KEY_GROUP_ID_INVALID", "group_id must be a positive integer")
+		}
 		// 验证分组权限
 		user, err := s.userRepo.GetByID(ctx, userID)
 		if err != nil {

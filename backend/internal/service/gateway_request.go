@@ -195,6 +195,56 @@ func normalizeClaudeCodeLongContextModel(model string) string {
 	return model
 }
 
+// MaxGatewayJSONDepth bounds nesting depth accepted before calling recursive
+// gjson.ValidBytes so deeply nested payloads cannot trigger stack overflow DoS.
+const MaxGatewayJSONDepth = 10000
+
+// MaxGatewayModelNameLength bounds inbound model identifiers accepted at gateway
+// ingress to prevent unbounded string retention across logs and caches.
+const MaxGatewayModelNameLength = 256
+
+// ErrModelNameTooLong is returned when an inbound request specifies a model
+// name exceeding MaxGatewayModelNameLength bytes.
+var ErrModelNameTooLong = errors.New("model name exceeds maximum length of 256 bytes")
+
+// validateJSONMaxDepth checks JSON container nesting iteratively without
+// recursion, skipping string literals and escaped quotes.
+func validateJSONMaxDepth(data []byte, maxDepth int) error {
+	depth := 0
+	inString := false
+	escaped := false
+	for _, b := range data {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return fmt.Errorf("json nesting depth exceeds maximum of %d", maxDepth)
+			}
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
 // parseGatewayRequestCurrentBody 只做标量和 raw range 轻量解析，不恢复 system/messages 对象图。
 func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) error {
 	if parsed == nil || parsed.Body == nil {
@@ -202,6 +252,9 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 	}
 
 	bodyBytes := parsed.Body.Bytes()
+	if err := validateJSONMaxDepth(bodyBytes, MaxGatewayJSONDepth); err != nil {
+		return err
+	}
 	if !gjson.ValidBytes(bodyBytes) {
 		return DescribeInvalidJSON(bodyBytes)
 	}
@@ -220,6 +273,9 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 			return fmt.Errorf("invalid model field type")
 		}
 		parsed.Model = modelResult.String()
+		if len(parsed.Model) > MaxGatewayModelNameLength {
+			return ErrModelNameTooLong
+		}
 		if protocol == domain.PlatformAnthropic {
 			normalizedModel := normalizeClaudeCodeLongContextModel(parsed.Model)
 			if normalizedModel != parsed.Model {

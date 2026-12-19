@@ -20,8 +20,9 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 		return
 	}
 	etag := c.GetHeader("If-None-Match")
-	if c.Param("model") != "" {
-		etag = "" // A collection ETag cannot validate a single-model representation.
+	restrictModels := h.gatewayService != nil && group != nil && h.gatewayService.ChannelRestrictsModels(c.Request.Context(), &group.ID)
+	if c.Param("model") != "" || restrictModels {
+		etag = "" // Single-model lookups and channel-restricted catalogues require the full body.
 	}
 	response, account, err := h.openAIGatewayService.FetchPinnedOpenAIModelsList(
 		c.Request.Context(), group, h.maxAccountSwitches, etag,
@@ -37,8 +38,60 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 		writeOpenAIModelsError(c, infraerrors.Code(err), "upstream_error", infraerrors.Message(err))
 		return
 	}
+	if restrictModels && response != nil && len(response.Body) > 0 {
+		filteredBody, filterErr := h.filterPinnedOpenAIModelsBody(c, group, response.Body)
+		if filterErr == nil {
+			filteredETag := service.CodexModelsManifestETag(filteredBody)
+			response = &service.OpenAIModelsResponse{
+				Body:        filteredBody,
+				ETag:        filteredETag,
+				NotModified: c.Param("model") == "" && service.CodexModelsManifestETagMatches(c.GetHeader("If-None-Match"), filteredETag),
+			}
+		}
+	}
 	setOpsSelectedAccount(c, account.ID, account.Platform)
 	writeOpenAIModelsResponse(c, response)
+}
+
+func (h *GatewayHandler) filterPinnedOpenAIModelsBody(c *gin.Context, group *service.Group, body []byte) ([]byte, error) {
+	var catalog struct {
+		Object string            `json:"object"`
+		Data   []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &catalog); err != nil {
+		return body, err
+	}
+	ids := make([]string, 0, len(catalog.Data))
+	entryIDs := make([]string, len(catalog.Data))
+	for i, raw := range catalog.Data {
+		var entry struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return body, err
+		}
+		entryIDs[i] = entry.ID
+		ids = append(ids, entry.ID)
+	}
+	allowed := h.filterListedModelsByChannelRestriction(c.Request.Context(), &group.ID, service.PlatformOpenAI, ids)
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, id := range allowed {
+		allowedSet[id] = struct{}{}
+	}
+	filtered := make([]json.RawMessage, 0, len(allowed))
+	for i, raw := range catalog.Data {
+		if _, ok := allowedSet[entryIDs[i]]; ok {
+			filtered = append(filtered, raw)
+		}
+	}
+	obj := catalog.Object
+	if obj == "" {
+		obj = "list"
+	}
+	return json.Marshal(struct {
+		Object string            `json:"object"`
+		Data   []json.RawMessage `json:"data"`
+	}{Object: obj, Data: filtered})
 }
 
 func writeOpenAIModelsError(c *gin.Context, status int, errorType, message string) {

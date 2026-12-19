@@ -1040,3 +1040,55 @@ func TestFailoverClientGone(t *testing.T) {
 		require.False(t, failoverClientGone(nil))
 	})
 }
+
+func TestFailoverState_ForceCacheBillingFor(t *testing.T) {
+	const boundID, otherID = int64(100), int64(200)
+
+	t.Run("切换后回到原绑定账号时不强制缓存计费", func(t *testing.T) {
+		mock := &mockTempUnscheduler{}
+		fs := NewFailoverState(3, true)
+		fs.SetBoundAccountID(boundID)
+
+		err := newTestFailoverErr(http.StatusTooManyRequests, false, false)
+		require.Equal(t, FailoverContinue, fs.HandleFailoverError(context.Background(), mock, otherID, "anthropic", maxSameAccountRetries, err))
+
+		require.True(t, fs.ForceCacheBilling)
+		require.False(t, fs.ForceCacheBillingFor(boundID))
+	})
+
+	t.Run("原绑定账号失败后由其他账号完成时仍强制缓存计费", func(t *testing.T) {
+		mock := &mockTempUnscheduler{}
+		fs := NewFailoverState(3, true)
+		fs.SetBoundAccountID(boundID)
+
+		err := newTestFailoverErr(500, false, false)
+		require.Equal(t, FailoverContinue, fs.HandleFailoverError(context.Background(), mock, boundID, "anthropic", maxSameAccountRetries, err))
+
+		require.True(t, fs.ForceCacheBillingFor(otherID))
+	})
+
+	t.Run("显式标记在回到原绑定账号时同样不强制", func(t *testing.T) {
+		mock := &mockTempUnscheduler{}
+		fs := NewFailoverState(3, true)
+		fs.SetBoundAccountID(boundID)
+
+		err := newTestFailoverErr(503, false, true)
+		fs.HandleFailoverError(context.Background(), mock, otherID, service.PlatformAntigravity, maxSameAccountRetries, err)
+
+		require.False(t, fs.ForceCacheBillingFor(boundID))
+		require.True(t, fs.ForceCacheBillingFor(otherID))
+	})
+
+	t.Run("无绑定会话或未记录绑定ID时保持原行为", func(t *testing.T) {
+		mock := &mockTempUnscheduler{}
+		fs := NewFailoverState(3, false)
+		fs.SetBoundAccountID(boundID)
+		err := newTestFailoverErr(500, false, true)
+		fs.HandleFailoverError(context.Background(), mock, otherID, "openai", maxSameAccountRetries, err)
+		require.True(t, fs.ForceCacheBillingFor(boundID))
+
+		fs2 := NewFailoverState(3, true)
+		fs2.HandleFailoverError(context.Background(), mock, otherID, "openai", maxSameAccountRetries, newTestFailoverErr(500, false, false))
+		require.True(t, fs2.ForceCacheBillingFor(boundID))
+	})
+}

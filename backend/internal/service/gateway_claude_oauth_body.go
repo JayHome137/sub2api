@@ -1137,9 +1137,55 @@ func enforceCacheControlLimit(body []byte) []byte {
 	return body
 }
 
+// claudeCodeCompactPreamble marks Claude Code's compaction prompt.
+const claudeCodeCompactPreamble = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n"
+
+// isClaudeCodeCompactionRequest checks the last user message and any system
+// messages after it. During a tool loop the compact prompt can be merged with
+// the tool_result or sent separately in a trailing system message.
+func isClaudeCodeCompactionRequest(body []byte) bool {
+	var closing []gjson.Result
+	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+		switch msg.Get("role").String() {
+		case "user":
+			closing = append(closing[:0], msg.Get("content"))
+		case "system":
+			if len(closing) > 0 {
+				content := msg.Get("content")
+				if content.Type == gjson.String || content.IsArray() {
+					closing = append(closing, content)
+				}
+			}
+		}
+		return true
+	})
+	for _, content := range closing {
+		if claudeContentHasCompactPrompt(content) {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeContentHasCompactPrompt(content gjson.Result) bool {
+	if content.Type == gjson.String {
+		return strings.HasPrefix(content.Str, claudeCodeCompactPreamble)
+	}
+	found := false
+	content.ForEach(func(_, block gjson.Result) bool {
+		found = block.Get("type").String() == "text" && strings.HasPrefix(block.Get("text").String(), claudeCodeCompactPreamble)
+		return !found
+	})
+	return found
+}
+
 // injectAnthropicCacheControlTTL1h 将已有 ephemeral cache_control 块的 ttl 强制写为 1h。
+// compaction 请求改为 5m，避免一次性压缩前缀浪费 1h 缓存写入成本。
 // 仅修改已经存在的 cache_control，不新增缓存断点。
 func injectAnthropicCacheControlTTL1h(body []byte) []byte {
+	if isClaudeCodeCompactionRequest(body) {
+		return forceEphemeralCacheControlTTL(body, "5m")
+	}
 	return forceEphemeralCacheControlTTL(body, cacheTTLTarget1h)
 }
 

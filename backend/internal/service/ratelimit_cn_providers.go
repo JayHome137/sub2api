@@ -271,11 +271,56 @@ func (s *RateLimitService) applyCNProviderReactive429(
 		s.handleCNProviderInsufficientBalance(ctx, account, extractUpstreamErrorMessage(responseBody))
 		return true
 	}
-	// 2) Coding Plan 窗口耗尽：冷却到快照中最早的窗口重置点（见
+	// 2) 智谱 Coding Plan 额度耗尽（1308/1310）文案自带重置时刻：直接冷却到该时刻，
+	// 解析失败或写库失败时回退到下面的快照冷却。
+	if s.cooldownZhipuQuotaToStatedReset(ctx, account, responseBody) {
+		return true
+	}
+	// 3) 瞬时限频/过载文案（如 Kimi engine_overloaded_error / 智谱 1302/1305）：
+	// 窗口快照未接近耗尽时交给默认秒级 429 冷却，避免误伤成小时级窗口停调。
+	if cnProviderResponseIndicatesTransient429(responseBody) && !cnProviderQuotaSnapshotNearExhaustion(account) {
+		return false
+	}
+	// 4) Coding Plan 窗口耗尽：冷却到快照中最早的窗口重置点（见
 	// cnProviderQuotaSnapshotReset：429 多由 5h 窗口触发，取较早点避免过度停调）。
 	if account.IsCodingPlan() &&
 		s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, "429", "cn_coding_plan_rate_limited") != nil {
 		return true
+	}
+	return false
+}
+
+const cnFrequencyLimitQuotaGuardPercent = 90
+
+func cnProviderResponseIndicatesTransient429(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	s := strings.ToLower(string(body))
+	for _, q := range []string{"额度已用尽", "额度耗尽", "usage limit", "quota exceeded", "quota exhausted", "quota will reset"} {
+		if strings.Contains(s, q) {
+			return false
+		}
+	}
+	for _, m := range []string{"速率限制", "请求频率", "too many requests", "rate_limit_exceeded", "ratelimit exceeded", "访问量过大", "overloaded"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func cnProviderQuotaSnapshotNearExhaustion(account *Account) bool {
+	if account == nil || len(account.Extra) == 0 {
+		return false
+	}
+	for _, suffix := range []string{cnExtraSuffix5hUsed, cnExtraSuffixWeeklyUsed} {
+		if used, ok := account.Extra[cnExtraKey(account.Platform, suffix)].(float64); ok && used >= cnFrequencyLimitQuotaGuardPercent {
+			return true
+		}
+		if used, ok := account.Extra[cnExtraKey(account.Platform, suffix)].(int); ok && float64(used) >= cnFrequencyLimitQuotaGuardPercent {
+			return true
+		}
 	}
 	return false
 }
