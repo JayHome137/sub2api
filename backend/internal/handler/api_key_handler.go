@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -196,6 +197,11 @@ func (h *APIKeyHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if req.GroupID != nil && *req.GroupID <= 0 {
+		response.ErrorFrom(c, infraerrors.BadRequest("API_KEY_GROUP_ID_INVALID", "group_id must be a positive integer"))
+		return
+	}
+
 	svcReq := service.CreateAPIKeyRequest{
 		Name:          req.Name,
 		GroupID:       req.GroupID,
@@ -263,6 +269,10 @@ func (h *APIKeyHandler) Update(c *gin.Context) {
 	}
 	if req.Name != "" {
 		svcReq.Name = &req.Name
+	}
+	if req.GroupID != nil && *req.GroupID <= 0 {
+		response.ErrorFrom(c, infraerrors.BadRequest("API_KEY_GROUP_ID_INVALID", "group_id must be a positive integer"))
+		return
 	}
 	svcReq.GroupID = req.GroupID
 	if req.Status != "" {

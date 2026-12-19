@@ -213,11 +213,11 @@ jobs:
           set -euo pipefail
           release_tag="v${VERSION}"
           notes="$(cat <<'EOF'
-          本版本更新内容：
+          本版本选择性移植上游核心修复与模型/协议改进（零 SQL 迁移、不包含支付与子站/工单功能）：
 
-          - 修复糖果题降智检测答案解析：支持“句首直接给出答案 + 括号拆分说明”（如 `21个（圆形9个，五角星形12个）。`、`21颗（圆形9颗，五角星形12颗）。`）及 `\boxed{...}` 等格式，补充 `答:`/`摸出`/`至少` 等引导词识别，避免正确答案被误判为 `inconclusive`。
-          - 移除糖果题预设答案默认值并强化必填校验：前后端不再提供或回退默认答案，创建及编辑糖果题检测时必须填写实际用于判定的单个有效数字；修复更新接口显式传空 `quality_expected_answer` 时被静默保留旧值的问题。
-          - 收紧默认糖果题提示词并完善测试：默认提示词改为要求仅输出最终阿拉伯数字（不带单位、括号说明或过程），并保留旧版提示词模式切换兼容；补充后端服务与处理器单元测试覆盖。
+          - 网关可靠性与计费修复：新增 Anthropic 非流式请求客户端断开后续跑计费（`gateway.non_stream_client_disconnect_timeout`，默认 1800s）；Vertex SA `/v1/messages/count_tokens` 提前返回 404 防止错误触发禁用；补齐 Chat Completions 原生流与 CC 回退流的 `stream_data_interval_timeout` 空闲超时；OpenAI 兼容 `/v1/messages` 流在部分输出后中断时正确下发 SSE `error` 事件；防止非 OpenAI 账号回退到全局 `gateway.openai_compact_model`；粘性会话 failover 回到原绑定账号时不再强制缓存计费；OpenAI HTTP 200 流内失败同步命中临时不可调度规则。
+          - 模型与协议适配：GPT-6.3 Codex OAuth 将 `system` 原位保留为可缓存 `developer` 前缀；OpenAI WS 按 turn 标记 `NativeCompactionV2`；Responses 按最新有效 `configuration_update` 记录 reasoning effort；内置 Codex CLI 版本下限提升至 `0.177.3`；智谱 429（1308/1310）解析重置时刻、团队 ID 自动补齐 `org-`/`proj_` 前缀，Kimi `engine_overloaded` 走短冷却；Anthropic→Chat 过滤服务端工具，Chat→Responses 保留 `refusal`/`content_filter`；Claude compaction 尾随 `system` 保持 5m TTL；官方 OpenAI/Anthropic API Key 连通性测试改用标准探测；Grok Responses `reasoning` 补齐 `summary` 并清理空壳项。
+          - 安全与模型目录治理（KISS 移植，保留现有 Ent 架构）：API Key 创建/更新拒绝 `group_id <= 0`（`API_KEY_GROUP_ID_INVALID`）；网关请求解析增加非递归 JSON 嵌套深度上限（10000）与模型名长度上限（256）；渠道 `restrict_models` 统一过滤 `/v1/models`、`pinnedOpenAIModels`、Codex 清单与 Antigravity 模型列表；管理端 `UserAllowedGroupsModal` 打开时实时拉取最新用户分组防止静默清空 `allowed_groups`；补充 `deepseek-flash` / `deepseek-v4.1-flash-1017` / `deepseek-v4.1-flash-1214` 元数据（384K 输出上限）与 DeepSeek `max_completion_tokens` 归一化；Anthropic 平台跳过自动 thinking 预过滤与签名整流以严格透传上游校验。
 
           同步发布全栈镜像、隔离渲染器镜像和 Linux 更新控制面。
           EOF

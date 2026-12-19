@@ -1420,13 +1420,27 @@ func mixedListingModelAllowed(groupPlatform, model string) bool {
 	return groupPlatform == PlatformGemini && isAntigravityGeminiModel(model)
 }
 
+func (s *GatewayService) ChannelRestrictsModels(ctx context.Context, groupID *int64) bool {
+	if s == nil || s.channelService == nil || groupID == nil || *groupID <= 0 {
+		return false
+	}
+	return s.channelService.ChannelRestrictsModels(ctx, *groupID)
+}
+
+func (s *GatewayService) FilterListedModelsByChannelRestriction(ctx context.Context, groupID *int64, platform string, models []string) []string {
+	if s == nil || s.channelService == nil || groupID == nil || *groupID <= 0 || len(models) == 0 {
+		return models
+	}
+	return s.channelService.FilterModelsAllowedByRestriction(ctx, *groupID, platform, models)
+}
+
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
 				modelsListCacheHitTotal.Add(1)
-				return cloneStringSlice(models)
+				return s.FilterListedModelsByChannelRestriction(ctx, groupID, platform, cloneStringSlice(models))
 			}
 		}
 	}
@@ -1509,7 +1523,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}
-	return cloneStringSlice(models)
+	return s.FilterListedModelsByChannelRestriction(ctx, groupID, platform, cloneStringSlice(models))
 }
 
 func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, groupID int64, model string) (CompositeModelOwnership, error) {
