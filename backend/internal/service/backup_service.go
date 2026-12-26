@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -391,12 +392,42 @@ func (s *BackupService) GetS3Config(ctx context.Context) (*BackupS3Config, error
 	return cfg, nil
 }
 
+var ErrS3SecretRequiredOnEndpointChange = infraerrors.BadRequest(
+	"S3_SECRET_REQUIRED_ON_ENDPOINT_CHANGE",
+	"secret access key must be re-entered when changing S3 endpoint",
+)
+
+func canonicalS3EndpointOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
 func (s *BackupService) UpdateS3Config(ctx context.Context, cfg BackupS3Config) (*BackupS3Config, error) {
 	// 如果没提供 secret，保留原有值。loadS3Config 会解密，所以这里拿到的是明文，
 	// 和调用方新填的 secret 一样，都必须走下面的加密再落库。
+	// 若 Endpoint origin 发生变更且未提供新密钥，拒绝沿用旧密钥以防凭证泄露到新端点。
 	if cfg.SecretAccessKey == "" {
 		old, _ := s.loadS3Config(ctx)
-		if old != nil {
+		if old != nil && old.SecretAccessKey != "" {
+			if canonicalS3EndpointOrigin(old.Endpoint) != canonicalS3EndpointOrigin(cfg.Endpoint) {
+				return nil, ErrS3SecretRequiredOnEndpointChange
+			}
 			cfg.SecretAccessKey = old.SecretAccessKey
 		}
 	}
@@ -437,10 +468,13 @@ func (s *BackupService) UpdateS3Config(ctx context.Context, cfg BackupS3Config) 
 }
 
 func (s *BackupService) TestS3Connection(ctx context.Context, cfg BackupS3Config) error {
-	// 如果没提供 secret，用已保存的
+	// 如果没提供 secret，用已保存的；若 Endpoint origin 改变则拒绝复用旧密钥。
 	if cfg.SecretAccessKey == "" {
 		old, _ := s.loadS3Config(ctx)
-		if old != nil {
+		if old != nil && old.SecretAccessKey != "" {
+			if canonicalS3EndpointOrigin(old.Endpoint) != canonicalS3EndpointOrigin(cfg.Endpoint) {
+				return ErrS3SecretRequiredOnEndpointChange
+			}
 			cfg.SecretAccessKey = old.SecretAccessKey
 		}
 	}

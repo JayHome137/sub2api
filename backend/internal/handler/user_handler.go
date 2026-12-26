@@ -332,7 +332,9 @@ func (h *UserHandler) UnbindIdentity(c *gin.Context) {
 		return
 	}
 	if unbound && h.authService != nil {
-		if err := h.authService.RevokeAllUserTokens(c.Request.Context(), subject.UserID); err != nil {
+		revokeCtx, cancelRevoke := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+		defer cancelRevoke()
+		if err := h.authService.RevokeAllUserTokens(revokeCtx, subject.UserID); err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}

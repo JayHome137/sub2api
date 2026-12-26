@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"net/url"
+	"os"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -47,7 +49,139 @@ const (
 	AirwallexDemoStaticDomain = "https://static-demo.airwallex.com"
 	// AirwallexDemoCheckoutDomain 是 Airwallex 沙箱环境收银台元素和 iframe 域名。
 	AirwallexDemoCheckoutDomain = "https://checkout-demo.airwallex.com"
+	// CSPAllowedFrameOriginsEnv constrains dynamic/DB-driven frame-src origins
+	// injected by SecurityHeaders. Set to "none" to block all dynamic origins.
+	CSPAllowedFrameOriginsEnv = "CSP_ALLOWED_FRAME_ORIGINS"
+	// compactAPICSPHeader is emitted on JSON /api/ routes when CSP is enabled.
+	compactAPICSPHeader = "default-src 'none'; frame-ancestors 'none'"
+	// baselinePermissionsPolicy restricts sensitive browser APIs by default.
+	baselinePermissionsPolicy = "geolocation=(), camera=(), usb=()"
 )
+
+type cspFrameOriginAllowlist struct {
+	configured bool
+	allowed    map[string]struct{}
+}
+
+func parseCSPAllowedFrameOriginsFromEnv() cspFrameOriginAllowlist {
+	raw := strings.TrimSpace(os.Getenv(CSPAllowedFrameOriginsEnv))
+	if raw == "" {
+		return cspFrameOriginAllowlist{}
+	}
+	allowed := make(map[string]struct{})
+	for _, token := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(token)
+		if entry == "" {
+			continue
+		}
+		lower := strings.ToLower(entry)
+		if lower == "none" || lower == "'none'" {
+			return cspFrameOriginAllowlist{configured: true, allowed: map[string]struct{}{}}
+		}
+		if canonical := canonicalizeCSPOrigin(entry); canonical != "" {
+			allowed[canonical] = struct{}{}
+		}
+	}
+	return cspFrameOriginAllowlist{configured: true, allowed: allowed}
+}
+
+func canonicalizeCSPOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n;,*") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+func (a cspFrameOriginAllowlist) blocksAll() bool {
+	return a.configured && len(a.allowed) == 0
+}
+
+func (a cspFrameOriginAllowlist) filter(origins []string) []string {
+	if len(origins) == 0 || a.blocksAll() {
+		return nil
+	}
+	var filtered []string
+	var seen map[string]struct{}
+	for _, raw := range origins {
+		origin := strings.TrimSpace(raw)
+		if origin == "" || strings.ContainsAny(origin, " \t\r\n;,*") {
+			continue
+		}
+		if a.configured {
+			canonical := canonicalizeCSPOrigin(origin)
+			if canonical == "" {
+				continue
+			}
+			if _, ok := a.allowed[canonical]; !ok {
+				continue
+			}
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(origins))
+		}
+		if _, dup := seen[origin]; dup {
+			continue
+		}
+		seen[origin] = struct{}{}
+		filtered = append(filtered, origin)
+	}
+	return filtered
+}
+
+// stripCSPNoncePlaceholder removes NonceTemplate fail-closed when nonce
+// generation fails (never downgrading to 'unsafe-inline'). If a directive
+// contained only the nonce placeholder, it falls back to 'none'.
+func stripCSPNoncePlaceholder(policy string) string {
+	rawDirectives := strings.Split(policy, ";")
+	out := make([]string, 0, len(rawDirectives))
+	for _, rawDirective := range rawDirectives {
+		fields := strings.Fields(strings.TrimSpace(rawDirective))
+		if len(fields) == 0 {
+			continue
+		}
+		kept := make([]string, 0, len(fields))
+		kept = append(kept, fields[0])
+		hadPlaceholder := false
+		for _, field := range fields[1:] {
+			if field == NonceTemplate {
+				hadPlaceholder = true
+				continue
+			}
+			kept = append(kept, field)
+		}
+		if hadPlaceholder && len(kept) == 1 {
+			kept = append(kept, "'none'")
+		}
+		out = append(out, strings.Join(kept, " "))
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, "; ") + ";"
+}
 
 var requiredCSPDirectiveValues = []struct {
 	directive string
@@ -116,32 +250,41 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 
 	// Enhance policy with required directives (nonce placeholder and Cloudflare Insights)
 	policy = enhanceCSPPolicy(policy)
+	frameOriginAllowlist := parseCSPAllowedFrameOriginsFromEnv()
 
 	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Header("Permissions-Policy", baselinePermissionsPolicy)
+		if isAPIRoutePath(c) {
+			c.Next()
+			return
+		}
+		if isPanelAPIRoutePath(c) {
+			if cfg.Enabled {
+				c.Header("Content-Security-Policy", compactAPICSPHeader)
+			}
+			c.Next()
+			return
+		}
+
 		finalPolicy := policy
-		if getFrameSrcOrigins != nil {
-			for _, origin := range getFrameSrcOrigins() {
+		if getFrameSrcOrigins != nil && !frameOriginAllowlist.blocksAll() {
+			for _, origin := range frameOriginAllowlist.filter(getFrameSrcOrigins()) {
 				if origin != "" {
 					finalPolicy = addToDirective(finalPolicy, "frame-src", origin)
 				}
 			}
 		}
 
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("X-Frame-Options", "DENY")
-		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
-		if isAPIRoutePath(c) {
-			c.Next()
-			return
-		}
-
 		if cfg.Enabled {
 			// Generate nonce for this request
 			nonce, err := GenerateNonce()
 			if err != nil {
-				// crypto/rand 失败时降级为无 nonce 的 CSP 策略
-				log.Printf("[SecurityHeaders] %v — 降级为无 nonce 的 CSP", err)
-				c.Header("Content-Security-Policy", strings.ReplaceAll(finalPolicy, NonceTemplate, "'unsafe-inline'"))
+				// crypto/rand 失败时 fail-closed 移除 nonce 占位，绝不降级为 'unsafe-inline'
+				log.Printf("[SecurityHeaders] %v — fail-closed 移除 nonce 占位", err)
+				c.Header("Content-Security-Policy", stripCSPNoncePlaceholder(finalPolicy))
 			} else {
 				c.Set(CSPNonceKey, nonce)
 				c.Header("Content-Security-Policy", strings.ReplaceAll(finalPolicy, NonceTemplate, "'nonce-"+nonce+"'"))
@@ -149,6 +292,13 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 		}
 		c.Next()
 	}
+}
+
+func isPanelAPIRoutePath(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	return strings.HasPrefix(c.Request.URL.Path, "/api/")
 }
 
 func isAPIRoutePath(c *gin.Context) bool {

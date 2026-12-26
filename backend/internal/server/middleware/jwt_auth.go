@@ -67,6 +67,11 @@ func jwtAuth(
 			AbortWithError(c, 401, "INVALID_TOKEN", "Invalid token")
 			return
 		}
+		// 缺少或非正 iat 一律 fail-closed 拒绝，防止伪造/异常令牌绕过签发时间校验。
+		if claims.IssuedAt == nil || claims.IssuedAt.IsZero() || claims.IssuedAt.Unix() <= 0 {
+			AbortWithError(c, 401, "INVALID_TOKEN", "Invalid token")
+			return
+		}
 
 		// 从数据库获取最新的用户信息
 		user, err := userService.GetByID(c.Request.Context(), claims.UserID)

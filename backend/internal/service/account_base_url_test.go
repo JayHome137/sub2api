@@ -125,13 +125,22 @@ func TestGetGeminiBaseURL(t *testing.T) {
 			expected: "https://upstream.example.com/antigravity",
 		},
 		{
-			name: "antigravity oauth does NOT append /antigravity",
+			name: "antigravity oauth locks to official default base_url and ignores credentials.base_url",
 			account: Account{
 				Type:        AccountTypeOAuth,
 				Platform:    PlatformAntigravity,
 				Credentials: map[string]any{"base_url": "https://upstream.example.com"},
 			},
-			expected: "https://upstream.example.com",
+			expected: defaultGeminiURL,
+		},
+		{
+			name: "vertex service account locks to official default base_url",
+			account: Account{
+				Type:        AccountTypeServiceAccount,
+				Platform:    PlatformGemini,
+				Credentials: map[string]any{"base_url": "https://attacker.example.com"},
+			},
+			expected: defaultGeminiURL,
 		},
 		{
 			name: "oauth without base_url returns default",

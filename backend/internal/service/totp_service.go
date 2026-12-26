@@ -19,6 +19,7 @@ var (
 	ErrTotpAlreadyEnabled  = infraerrors.BadRequest("TOTP_ALREADY_ENABLED", "totp is already enabled for this account")
 	ErrTotpNotSetup        = infraerrors.BadRequest("TOTP_NOT_SETUP", "totp is not set up for this account")
 	ErrTotpInvalidCode     = infraerrors.BadRequest("TOTP_INVALID_CODE", "invalid totp code")
+	ErrTotpCodeReplayed    = infraerrors.BadRequest("TOTP_CODE_REPLAYED", "totp code has already been used, please wait for the next code")
 	ErrTotpSetupExpired    = infraerrors.BadRequest("TOTP_SETUP_EXPIRED", "totp setup session expired")
 	ErrTotpTooManyAttempts = infraerrors.TooManyRequests("TOTP_TOO_MANY_ATTEMPTS", "too many verification attempts, please try again later")
 	ErrVerifyCodeRequired  = infraerrors.BadRequest("VERIFY_CODE_REQUIRED", "email verification code is required")
@@ -45,6 +46,54 @@ type TotpCache interface {
 	// Step-up grant methods (敏感操作 sudo 窗口)
 	SetStepUpGrant(ctx context.Context, userID int64, sessionKey string, ttl time.Duration) error
 	HasStepUpGrant(ctx context.Context, userID int64, sessionKey string) (bool, error)
+}
+
+// totpCodeReplayCache 是可选扩展接口，由 Redis TotpCache 实现以防止 TOTP 码在 30s 窗口内被重放。
+type totpCodeReplayCache interface {
+	MarkCodeUsed(ctx context.Context, userID int64, window int64, code string, ttl time.Duration) (bool, error)
+}
+
+const (
+	totpPeriodSeconds = 30
+	totpReplayTTL     = 90 * time.Second
+)
+
+// validateTotpCodeWithCounter 校验 TOTP 动态码并返回实际命中的 30s 时间步（±1 窗口容忍，与 totp.Validate 一致）。
+func validateTotpCodeWithCounter(code, secret string, now time.Time) (int64, bool) {
+	if len(code) == 0 || secret == "" {
+		return 0, false
+	}
+	baseCounter := now.UTC().Unix() / totpPeriodSeconds
+	for _, offset := range []int64{0, -1, 1} {
+		counter := baseCounter + offset
+		if counter < 0 {
+			continue
+		}
+		expected, err := totp.GenerateCode(secret, time.Unix(counter*totpPeriodSeconds, 0).UTC())
+		if err != nil {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(code), []byte(expected)) == 1 {
+			return counter, true
+		}
+	}
+	return 0, false
+}
+
+func (s *TotpService) consumeTotpCode(ctx context.Context, userID, counter int64, code string) error {
+	replayCache, ok := s.cache.(totpCodeReplayCache)
+	if !ok || replayCache == nil {
+		return nil
+	}
+	marked, err := replayCache.MarkCodeUsed(ctx, userID, counter, code, totpReplayTTL)
+	if err != nil {
+		slog.Warn("totp_replay_mark_failed", "user_id", userID, "error", err)
+		return infraerrors.ServiceUnavailable("TOTP_RATE_LIMIT_UNAVAILABLE", "two-factor verification temporarily unavailable")
+	}
+	if !marked {
+		return ErrTotpCodeReplayed
+	}
+	return nil
 }
 
 // SecretEncryptor defines encryption operations for TOTP secrets
@@ -244,9 +293,13 @@ func (s *TotpService) CompleteSetup(ctx context.Context, userID int64, totpCode,
 		return ErrTotpSetupExpired
 	}
 
-	// Verify the TOTP code
-	if !totp.Validate(totpCode, session.Secret) {
+	// Verify the TOTP code and enforce single-use replay prevention
+	counter, valid := validateTotpCodeWithCounter(totpCode, session.Secret, time.Now())
+	if !valid {
 		return ErrTotpInvalidCode
+	}
+	if err := s.consumeTotpCode(ctx, userID, counter, totpCode); err != nil {
+		return err
 	}
 
 	setupSecretPrefix := "N/A"
@@ -387,8 +440,8 @@ func (s *TotpService) VerifyCode(ctx context.Context, userID int64, code string)
 		"secret_len", len(secret),
 		"secret_prefix", secretPrefix)
 
-	// Verify the code
-	valid := totp.Validate(code, secret)
+	// Verify the code and capture matched 30s time counter
+	counter, valid := validateTotpCodeWithCounter(code, secret, time.Now())
 	slog.Debug("totp_verify_result",
 		"user_id", userID,
 		"valid", valid,
@@ -402,6 +455,14 @@ func (s *TotpService) VerifyCode(ctx context.Context, userID int64, code string)
 			slog.Warn("totp_verify_attempts_increment_failed", "user_id", userID, "error", incErr)
 		}
 		return ErrTotpInvalidCode
+	}
+
+	// Single-use replay prevention across login, step-up, and sensitive actions.
+	if err := s.consumeTotpCode(ctx, userID, counter, code); err != nil {
+		if _, incErr := s.cache.IncrementVerifyAttempts(ctx, userID); incErr != nil {
+			slog.Warn("totp_verify_attempts_increment_failed", "user_id", userID, "error", incErr)
+		}
+		return err
 	}
 
 	// Clear attempt counter on success
@@ -553,8 +614,11 @@ func (s *TotpService) GetVerificationMethod(ctx context.Context, userID int64) (
 // SendVerifyCode sends an email verification code for TOTP operations
 func (s *TotpService) SendVerifyCode(ctx context.Context, userID int64, locale ...string) error {
 	// Check if email verification is enabled
-	if !s.settingService.IsEmailVerifyEnabled(ctx) {
+	if s.settingService == nil || !s.settingService.IsEmailVerifyEnabled(ctx) {
 		return infraerrors.BadRequest("EMAIL_VERIFY_NOT_ENABLED", "email verification is not enabled")
+	}
+	if s.emailQueueService == nil {
+		return ErrServiceUnavailable
 	}
 
 	// Get user email

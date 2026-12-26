@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -511,7 +512,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
-	// 两个安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
+	// totp_enabled 是值类型。省略时持久化层会跳过该键，审计也应使用原值，
+	// 避免将未提交的零值误报为关闭 TOTP。
+	if _, keep := omitted[service.SettingKeyTotpEnabled]; keep {
+		req.TotpEnabled = previousSettings.TotpEnabled
+	}
+
+	// 其余安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
 	// 用不含新字段的全量 payload 保存设置时把安全开关静默重置。
 	sessionBindingEnabled := previousSettings.SessionBindingEnabled
 	if req.SessionBindingEnabled != nil {
@@ -1219,8 +1226,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 					response.BadRequest(c, "OIDC Client Secret is required when enabled")
 					return
 				}
+				if oidcCredentialOriginChanged(previousSettings, req) {
+					response.BadRequest(c, "OIDC Client Secret must be re-entered when changing Client ID or OIDC endpoints")
+					return
+				}
 				req.OIDCConnectClientSecret = previousSettings.OIDCConnectClientSecret
 			}
+		}
+	} else if req.OIDCConnectClientSecret == "" && previousSettings.OIDCConnectClientSecret != "" {
+		if oidcCredentialOriginChanged(previousSettings, req) {
+			response.BadRequest(c, "OIDC Client Secret must be re-entered when changing Client ID or OIDC endpoints")
+			return
 		}
 	}
 
@@ -2542,4 +2558,53 @@ func (h *SettingHandler) ensureUserAttributeDefinition(ctx context.Context, key,
 		return
 	}
 	slog.Info("dingtalk: created user attribute definition", "key", key, "name", name, "type", attrType)
+}
+
+func canonicalOIDCOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// oidcCredentialOriginChanged checks whether an update changes OIDC ClientID or
+// any OIDC endpoint origin relative to previousSettings. Empty incoming fields
+// are treated as unchanged so partial setting saves never false-positive.
+func oidcCredentialOriginChanged(prev *service.SystemSettings, req UpdateSettingsRequest) bool {
+	if prev == nil {
+		return false
+	}
+	if next := strings.TrimSpace(req.OIDCConnectClientID); next != "" && strings.TrimSpace(prev.OIDCConnectClientID) != "" && next != strings.TrimSpace(prev.OIDCConnectClientID) {
+		return true
+	}
+	urlPairs := [][2]string{
+		{prev.OIDCConnectIssuerURL, req.OIDCConnectIssuerURL},
+		{prev.OIDCConnectDiscoveryURL, req.OIDCConnectDiscoveryURL},
+		{prev.OIDCConnectAuthorizeURL, req.OIDCConnectAuthorizeURL},
+		{prev.OIDCConnectTokenURL, req.OIDCConnectTokenURL},
+		{prev.OIDCConnectUserInfoURL, req.OIDCConnectUserInfoURL},
+		{prev.OIDCConnectJWKSURL, req.OIDCConnectJWKSURL},
+	}
+	for _, pair := range urlPairs {
+		prevOrigin := canonicalOIDCOrigin(pair[0])
+		nextOrigin := canonicalOIDCOrigin(pair[1])
+		if nextOrigin != "" && prevOrigin != "" && nextOrigin != prevOrigin {
+			return true
+		}
+	}
+	return false
 }
