@@ -11,6 +11,7 @@ import (
 	"net/mail"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -89,6 +90,10 @@ type AuthService struct {
 	affiliateService      *AffiliateService
 	defaultSubAssigner    DefaultSubscriptionAssigner
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+
+	// passwordTimingEqualizer 仅供单测注入，用来断言「账号不存在」或异常哈希分支确实
+	// 做了等成本比对；为 nil 时走进程级占位哈希 bcrypt 比对。
+	passwordTimingEqualizer func(password string)
 }
 
 type CaptchaProof struct {
@@ -534,12 +539,44 @@ func (s *AuthService) IsEmailVerifyEnabled(ctx context.Context) bool {
 	return s.settingService.IsEmailVerifyEnabled(ctx)
 }
 
+// passwordHashCost 是 HashPassword 与登录防枚举占位哈希共用的 bcrypt cost。
+// 二者必须一致，否则「账号不存在」与「密码错误」的响应耗时会重新拉开差距。
+const passwordHashCost = bcrypt.DefaultCost
+
+// loginTimingFallbackHash 仅在进程内生成占位哈希失败时兜底（cost 与
+// passwordHashCost 一致，由单测校验）。它不属于任何账号，比对结果总被丢弃。
+const loginTimingFallbackHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+var (
+	loginTimingDummyHashOnce  sync.Once
+	loginTimingDummyHashValue []byte
+)
+
+// loginTimingDummyHash 返回进程级占位 bcrypt 哈希：首次调用时用随机口令按
+// passwordHashCost 生成一次并缓存，之后每次请求只做比对、绝不重新生成。
+func loginTimingDummyHash() []byte {
+	loginTimingDummyHashOnce.Do(func() {
+		loginTimingDummyHashValue = []byte(loginTimingFallbackHash)
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return
+		}
+		hashed, err := bcrypt.GenerateFromPassword(secret, passwordHashCost)
+		if err != nil {
+			return
+		}
+		loginTimingDummyHashValue = hashed
+	})
+	return loginTimingDummyHashValue
+}
+
 // Login 用户登录，返回JWT token
 func (s *AuthService) Login(ctx context.Context, email, password string) (string, *User, error) {
 	// 查找用户
 	user, err := s.userRepo.GetByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
+			s.EqualizePasswordTiming(password)
 			return "", nil, ErrInvalidCredentials
 		}
 		// 记录数据库错误但不暴露给用户
@@ -547,8 +584,8 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 		return "", nil, ErrServiceUnavailable
 	}
 
-	// 验证密码
-	if !s.CheckPassword(password, user.PasswordHash) {
+	// 验证密码（含缺失/损坏/低 cost 哈希等成本比对，防账号枚举计时差）
+	if !s.checkPasswordWithTimingEqualization(password, user.PasswordHash) {
 		return "", nil, ErrInvalidCredentials
 	}
 
@@ -1211,6 +1248,11 @@ func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email 
 	if !IsRegistrationEmailSuffixLimited(email, whitelist) {
 		return nil
 	}
+	if !s.settingService.IsEmailVerifyEnabled(ctx) {
+		// 关闭注册邮箱验证时，若管理员配置了邮箱后缀白名单，则禁止非白名单域名的
+		// 「每域限量 1 号」豁免，严格执行白名单以防未验证随机域名批量刷号。
+		return buildEmailSuffixNotAllowedError(whitelist)
+	}
 	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
@@ -1458,7 +1500,7 @@ func (s *AuthService) GetAccessTokenExpiresIn() int {
 
 // HashPassword 使用bcrypt加密密码
 func (s *AuthService) HashPassword(password string) (string, error) {
-	hashedBytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedBytes, err := bcrypt.GenerateFromPassword([]byte(password), passwordHashCost)
 	if err != nil {
 		return "", err
 	}
@@ -1469,6 +1511,29 @@ func (s *AuthService) HashPassword(password string) (string, error) {
 func (s *AuthService) CheckPassword(password, hashedPassword string) bool {
 	err := bcrypt.CompareHashAndPassword([]byte(hashedPassword), []byte(password))
 	return err == nil
+}
+
+// checkPasswordWithTimingEqualization 校验密码；失败时若库里哈希缺失/损坏（bcrypt
+// 会立即返回）或 cost 低于现行值（比对明显更快），补一次等成本比对，避免据此
+// 区分账号是否存在。
+func (s *AuthService) checkPasswordWithTimingEqualization(password, hashedPassword string) bool {
+	if s.CheckPassword(password, hashedPassword) {
+		return true
+	}
+	if cost, costErr := bcrypt.Cost([]byte(hashedPassword)); costErr != nil || cost < passwordHashCost {
+		s.EqualizePasswordTiming(password)
+	}
+	return false
+}
+
+// EqualizePasswordTiming 执行一次等成本的 bcrypt 比对，用于「账号不存在」与异常哈希
+// 分支抹平响应时间差。结果固定为 false，不参与任何判断。
+func (s *AuthService) EqualizePasswordTiming(password string) {
+	if s != nil && s.passwordTimingEqualizer != nil {
+		s.passwordTimingEqualizer(password)
+		return
+	}
+	_ = bcrypt.CompareHashAndPassword(loginTimingDummyHash(), []byte(password))
 }
 
 // RefreshToken 刷新token

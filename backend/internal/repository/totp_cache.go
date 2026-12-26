@@ -16,6 +16,7 @@ const (
 	totpLoginKeyPrefix    = "totp:login:"
 	totpAttemptsKeyPrefix = "totp:attempts:"
 	totpStepUpKeyPrefix   = "totp:stepup:"
+	totpUsedCodeKeyPrefix = "totp:used:"
 	totpAttemptsTTL       = 15 * time.Minute
 )
 
@@ -168,4 +169,15 @@ func (c *TotpCache) HasStepUpGrant(ctx context.Context, userID int64, sessionKey
 		return false, fmt.Errorf("get step-up grant: %w", err)
 	}
 	return true, nil
+}
+
+// MarkCodeUsed 原子标记指定 (userID, window, code) 已消费，防 30s 窗口内 TOTP 码重放。
+// 返回 true 表示首次消费成功；返回 false 表示该动态码已被使用过。
+func (c *TotpCache) MarkCodeUsed(ctx context.Context, userID int64, window int64, code string, ttl time.Duration) (bool, error) {
+	key := fmt.Sprintf("%s%d:%d:%s", totpUsedCodeKeyPrefix, userID, window, code)
+	ok, err := c.rdb.SetNX(ctx, key, "1", ttl).Result()
+	if err != nil {
+		return false, fmt.Errorf("mark totp code used: %w", err)
+	}
+	return ok, nil
 }

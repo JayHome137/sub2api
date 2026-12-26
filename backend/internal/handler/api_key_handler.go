@@ -80,7 +80,7 @@ func validateAPIKeyCreateRequest(req CreateAPIKeyRequest) error {
 	if req.RateLimit7d != nil && !validAPIKeyLimit(*req.RateLimit7d) {
 		return errors.New("invalid rate_limit_7d")
 	}
-	if req.ExpiresInDays != nil && *req.ExpiresInDays <= 0 {
+	if req.ExpiresInDays != nil && (*req.ExpiresInDays <= 0 || *req.ExpiresInDays > service.MaxAPIKeyExpiresInDays) {
 		return errors.New("invalid expires_in_days")
 	}
 	return nil

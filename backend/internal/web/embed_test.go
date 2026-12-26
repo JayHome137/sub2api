@@ -482,30 +482,52 @@ func TestOverrideFilesNeverReceiveImmutableCacheHeaders(t *testing.T) {
 	t.Parallel()
 
 	overrideDir := t.TempDir()
-	cleanPath := "assets/index-AbCd1234.js"
-	filePath := filepath.Join(overrideDir, cleanPath)
-	require.NoError(t, os.MkdirAll(filepath.Dir(filePath), 0o755))
-	require.NoError(t, os.WriteFile(filePath, []byte("override"), 0o644))
+	allowedPath := "logo.svg"
+	allowedFilePath := filepath.Join(overrideDir, allowedPath)
+	require.NoError(t, os.WriteFile(allowedFilePath, []byte("<svg/>"), 0o644))
 
-	t.Run("frontend_server_override", func(t *testing.T) {
+	blockedJSPath := "assets/index-AbCd1234.js"
+	blockedJSFilePath := filepath.Join(overrideDir, blockedJSPath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(blockedJSFilePath), 0o755))
+	require.NoError(t, os.WriteFile(blockedJSFilePath, []byte("alert(1)"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(overrideDir, "index.html"), []byte("<html></html>"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(overrideDir, "frontend-build.json"), []byte("{}"), 0o644))
+
+	symlinkPath := filepath.Join(overrideDir, "favicon.ico")
+	require.NoError(t, os.Symlink(allowedFilePath, symlinkPath))
+
+	t.Run("frontend_server_override_allows_brand_assets_only", func(t *testing.T) {
 		t.Parallel()
+		server := &FrontendServer{overrideDir: overrideDir}
+
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/"+cleanPath, nil)
-
-		server := &FrontendServer{overrideDir: overrideDir}
-		assert.True(t, server.tryServeOverride(c, cleanPath))
+		c.Request = httptest.NewRequest(http.MethodGet, "/"+allowedPath, nil)
+		assert.True(t, server.tryServeOverride(c, allowedPath))
 		assert.Empty(t, w.Header().Get("Cache-Control"))
+
+		for _, blocked := range []string{blockedJSPath, "index.html", "frontend-build.json", "favicon.ico", "../logo.svg", "sub/logo.svg"} {
+			wb := httptest.NewRecorder()
+			cb, _ := gin.CreateTestContext(wb)
+			cb.Request = httptest.NewRequest(http.MethodGet, "/"+blocked, nil)
+			assert.False(t, server.tryServeOverride(cb, blocked), "expected %q to be blocked", blocked)
+		}
 	})
 
-	t.Run("legacy_override", func(t *testing.T) {
+	t.Run("legacy_override_allows_brand_assets_only", func(t *testing.T) {
 		t.Parallel()
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/"+cleanPath, nil)
-
-		assert.True(t, tryServeOverrideFile(c, overrideDir, cleanPath))
+		c.Request = httptest.NewRequest(http.MethodGet, "/"+allowedPath, nil)
+		assert.True(t, tryServeOverrideFile(c, overrideDir, allowedPath))
 		assert.Empty(t, w.Header().Get("Cache-Control"))
+
+		for _, blocked := range []string{blockedJSPath, "index.html", "frontend-build.json", "favicon.ico"} {
+			wb := httptest.NewRecorder()
+			cb, _ := gin.CreateTestContext(wb)
+			cb.Request = httptest.NewRequest(http.MethodGet, "/"+blocked, nil)
+			assert.False(t, tryServeOverrideFile(cb, overrideDir, blocked), "expected %q to be blocked", blocked)
+		}
 	})
 }
 

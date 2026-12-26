@@ -5,10 +5,15 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -234,14 +239,8 @@ func TestVertexProvider_CleanupRejectsUnsafePath(t *testing.T) {
 }
 
 func TestVertexProvider_ErrorsDoNotExposeServiceAccountSecrets(t *testing.T) {
-	privateKey := "-----BEGIN PRIVATE KEY-----secret-----END PRIVATE KEY-----"
+	privateKey := testVertexRSAPrivateKeyPEM()
 	account := vertexServiceAccount()
-	account.Credentials["service_account_json"] = map[string]any{
-		"type":         "service_account",
-		"project_id":   "proj",
-		"private_key":  privateKey,
-		"client_email": "svc@proj.iam.gserviceaccount.com",
-	}
 	provider := newTestVertexProvider(&fakeVertexBatchClient{createErr: &VertexAPIError{StatusCode: 403, Message: "do not expose " + privateKey}}, &fakeVertexObjectStore{})
 
 	_, err := provider.Submit(context.Background(), nil, account, validVertexBatchInput())
@@ -299,6 +298,29 @@ func newTestVertexProvider(client *fakeVertexBatchClient, store *fakeVertexObjec
 	}, client, store, &fakeGeminiTokenCache{token: "ya29.test-token"})
 }
 
+var (
+	testVertexRSAPEMOnce  sync.Once
+	testVertexRSAPEMValue string
+)
+
+func testVertexRSAPrivateKeyPEM() string {
+	testVertexRSAPEMOnce.Do(func() {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			panic(err)
+		}
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			panic(err)
+		}
+		testVertexRSAPEMValue = string(pem.EncodeToMemory(&pem.Block{
+			Type:  "PRIVATE KEY",
+			Bytes: der,
+		}))
+	})
+	return testVertexRSAPEMValue
+}
+
 func vertexServiceAccount() *Account {
 	return &Account{
 		Platform: PlatformGemini,
@@ -307,7 +329,7 @@ func vertexServiceAccount() *Account {
 			"service_account_json": map[string]any{
 				"type":         "service_account",
 				"project_id":   "proj",
-				"private_key":  "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+				"private_key":  testVertexRSAPrivateKeyPEM(),
 				"client_email": "svc@proj.iam.gserviceaccount.com",
 			},
 		},

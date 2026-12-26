@@ -213,11 +213,12 @@ jobs:
           set -euo pipefail
           release_tag="v${VERSION}"
           notes="$(cat <<'EOF'
-          本版本选择性移植上游核心修复与模型/协议改进（零 SQL 迁移、不包含支付与子站/工单功能）：
+          本版本针对上游近半月及跨历史版本的账号安全、注册防刷与鉴权漏洞进行全量审计与选择性移植（零 SQL 迁移、保留 Ent 架构，不包含支付/分站/工单功能）：
 
-          - 网关可靠性与计费修复：新增 Anthropic 非流式请求客户端断开后续跑计费（`gateway.non_stream_client_disconnect_timeout`，默认 1800s）；Vertex SA `/v1/messages/count_tokens` 提前返回 404 防止错误触发禁用；补齐 Chat Completions 原生流与 CC 回退流的 `stream_data_interval_timeout` 空闲超时；OpenAI 兼容 `/v1/messages` 流在部分输出后中断时正确下发 SSE `error` 事件；防止非 OpenAI 账号回退到全局 `gateway.openai_compact_model`；粘性会话 failover 回到原绑定账号时不再强制缓存计费；OpenAI HTTP 200 流内失败同步命中临时不可调度规则。
-          - 模型与协议适配：GPT-6.3 Codex OAuth 将 `system` 原位保留为可缓存 `developer` 前缀；OpenAI WS 按 turn 标记 `NativeCompactionV2`；Responses 按最新有效 `configuration_update` 记录 reasoning effort；内置 Codex CLI 版本下限提升至 `0.177.3`；智谱 429（1308/1310）解析重置时刻、团队 ID 自动补齐 `org-`/`proj_` 前缀，Kimi `engine_overloaded` 走短冷却；Anthropic→Chat 过滤服务端工具，Chat→Responses 保留 `refusal`/`content_filter`；Claude compaction 尾随 `system` 保持 5m TTL；官方 OpenAI/Anthropic API Key 连通性测试改用标准探测；Grok Responses `reasoning` 补齐 `summary` 并清理空壳项。
-          - 安全与模型目录治理（KISS 移植，保留现有 Ent 架构）：API Key 创建/更新拒绝 `group_id <= 0`（`API_KEY_GROUP_ID_INVALID`）；网关请求解析增加非递归 JSON 嵌套深度上限（10000）与模型名长度上限（256）；渠道 `restrict_models` 统一过滤 `/v1/models`、`pinnedOpenAIModels`、Codex 清单与 Antigravity 模型列表；管理端 `UserAllowedGroupsModal` 打开时实时拉取最新用户分组防止静默清空 `allowed_groups`；补充 `deepseek-flash` / `deepseek-v4.1-flash-1017` / `deepseek-v4.1-flash-1214` 元数据（384K 输出上限）与 DeepSeek `max_completion_tokens` 归一化；Anthropic 平台跳过自动 thinking 预过滤与签名整流以严格透传上游校验。
+          - 计费与请求关联安全（KISS #1326 / #1334）：`RequestLogger()` 无条件生成服务端权威 UUIDv4 写入 `ctxkey.RequestID` 与 `X-Request-ID`，不再采信客户端 `X-Request-ID` 作为计费去重键（入站值仅作 `incoming_request_id` 审计日志）；`normalizeCorrelationID` 拒绝 ASCII 控制字符防止日志注入。
+          - 登录防枚举与鉴权会话加固（KISS #1320 / #1323 / #1382 / #1354 / #1221 / WS 7de3ea9c9）：`Login` 与 OAuth 待绑定 `ValidatePasswordCredentials` 统一接入进程级现行 cost 占位 bcrypt 与损坏/低 cost 哈希等成本比对；JWT 用户与管理中间件 fail-closed 拒绝缺失或非正 `iat`；`UnbindIdentity` 吊销会话改用独立超时 `context.WithoutCancel` 防断连绕过；全局启用 TOTP 30s 窗口单次消费防重放与 `SendVerifyCode` fail-fast；修复前端并发 `refreshUser`/`setToken` 竞态导致余额回退或会话串扰。
+          - 注册与 OAuth 安全修复（WS #9126 / KISS #1031 / #1019 / #1151 / #1221）：修复关闭全局邮箱验证后第三方首登建号表单隐藏验证码导致无法注册；关闭邮箱验证且存在白名单时禁止非白名单域名限量豁免；修复 OAuth 已存在邮箱并发竞态误标 `created=true`；修复 `user_repo` 将 `github`/`google` `signup_source` 误写为 `email`；验证码发送失败回滚缓存防锁 60s 冷却。
+          - 基础设施、凭证隔离与依赖安全（KISS #1444 / #884 / #1220 / #1081 / #875 / #1016 / WS a460bba42 / #9642 / 82069ca8b）：`embed_on` 磁盘覆盖收紧至 5 项品牌静态资源并用 `os.Lstat` 禁符号链接；`JWT_SECRET` 以环境变量为唯一权威并拒绝弱占位符；`SecurityHeaders` 补齐 `Permissions-Policy`、`/api/` 紧凑 CSP、`CSP_ALLOWED_FRAME_ORIGINS` 及 nonce 失败 fail-closed（永不降级 `'unsafe-inline'`）；隔离 Google OAuth/Vertex SA 令牌缓存键、前置 RSA PEM 校验并锁定官方 `GetGeminiBaseURL`；S3 备份与 OIDC 变更端点/ClientID 时拒绝静默沿用旧密钥；限制 API Key `expires_in_days` 上限 36500；修复管理设置页省略 `totp_enabled` 误关 TOTP 与旧标签页重放安全开关；`setup.go` libpq DSN 密码转义；升级前端 `axios`（GHSA-6746-99mh-37fc）并覆盖 `parse5 >= 8.1.1`（GHSA-wp8c-jm64-5g84）。
 
           同步发布全栈镜像、隔离渲染器镜像和 Linux 更新控制面。
           EOF

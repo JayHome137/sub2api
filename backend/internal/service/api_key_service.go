@@ -54,6 +54,10 @@ var (
 	ErrAPIKeyRateLimit7dExceeded = infraerrors.TooManyRequests("API_KEY_RATE_7D_EXCEEDED", "api key 7天限额已用完")
 )
 
+// MaxAPIKeyExpiresInDays bounds expires_in_days (100 years) so time.Now().AddDate
+// cannot produce out-of-range timestamps that trigger PostgreSQL HTTP 500 errors.
+const MaxAPIKeyExpiresInDays = 36500
+
 const (
 	MaxAPIKeyCredentialBytes     = 128
 	defaultAuthLookupConcurrency = 64
@@ -596,7 +600,10 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 	}
 
 	// Set expiration time if specified
-	if req.ExpiresInDays != nil && *req.ExpiresInDays > 0 {
+	if req.ExpiresInDays != nil {
+		if *req.ExpiresInDays <= 0 || *req.ExpiresInDays > MaxAPIKeyExpiresInDays {
+			return nil, infraerrors.BadRequest("INVALID_EXPIRES_IN_DAYS", fmt.Sprintf("expires_in_days must be between 1 and %d", MaxAPIKeyExpiresInDays))
+		}
 		expiresAt := time.Now().AddDate(0, 0, *req.ExpiresInDays)
 		apiKey.ExpiresAt = &expiresAt
 	}

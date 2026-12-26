@@ -361,6 +361,7 @@ func (s *EmailService) SendVerifyCode(ctx context.Context, email, siteName strin
 			return nil
 		}
 		if !shouldFallbackNotificationEmail(err) {
+			_ = s.cache.DeleteVerificationCode(ctx, email)
 			return err
 		}
 		slog.Warn("failed to send templated verification email, falling back to legacy template", "recipient_hash", notificationEmailHash(email), "error", err)
@@ -370,8 +371,9 @@ func (s *EmailService) SendVerifyCode(ctx context.Context, email, siteName strin
 	subject := fmt.Sprintf("[%s] Email Verification Code", siteName)
 	body := s.buildVerifyCodeEmailBody(code, siteName)
 
-	// 发送邮件
+	// 发送邮件；若发送失败则回滚刚写入的验证码，避免用户被锁进 60s 冷却期。
 	if err := s.SendEmail(ctx, email, subject, body); err != nil {
+		_ = s.cache.DeleteVerificationCode(ctx, email)
 		return fmt.Errorf("send email: %w", err)
 	}
 
